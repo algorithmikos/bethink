@@ -15,6 +15,7 @@ import {
   askCommitTagReview,
   askPreRelease,
   confirmVersionBump,
+  askBumpLevel,
   askOllamaFallback,
   confirmFinalAction,
   ENTRY_TYPES,
@@ -159,6 +160,7 @@ async function main() {
     nextVersion: null,
     preRelease: null,
     baseType: null,
+    overrideBump: null,
   };
 
   // ─── State machine loop ───────────────────────────────────────────────────
@@ -425,12 +427,26 @@ async function main() {
 
       // ── Version bump confirmation ────────────────────────────────────────
       case S.VERSION: {
-        const { nextVersion, baseType } = calculateNextVersion(currentVersion, ctx.entries, ctx.preRelease);
+        // ctx.overrideBump is null normally, or 'major'/'minor'/'patch' if user overrode
+        const { nextVersion, baseType } = calculateNextVersion(
+          currentVersion, ctx.entries, ctx.preRelease, ctx.overrideBump ?? null
+        );
         ctx.nextVersion = nextVersion;
         ctx.baseType    = baseType;
+
         const confirmed = await confirmVersionBump(currentVersion, nextVersion, baseType, ctx.preRelease);
+
         if (confirmed === '__back') { state = S.RELEASE_TYPE; break; }
-        if (!confirmed) { state = S.RELEASE_TYPE; break; }
+
+        if (confirmed === 'override') {
+          const level = await askBumpLevel();
+          if (level === '__back') break; // stay on VERSION, re-show bump
+          ctx.overrideBump = level;
+          break; // loop VERSION again with new override
+        }
+
+        // 'yes'
+        ctx.overrideBump = null; // reset for future runs
         state = S.FINAL;
         break;
       }

@@ -1,4 +1,5 @@
 import inquirer from 'inquirer';
+import chalk from 'chalk';
 
 function dim(s) { return `(${s})`; }
 
@@ -274,16 +275,33 @@ export async function askPreRelease() {
 
 export async function confirmVersionBump(currentVersion, nextVersion, baseType, preRelease) {
   const label = preRelease ? `pre-${baseType} (${preRelease})` : baseType;
+  if (baseType === 'major') {
+    console.log(chalk.gray('  ℹ  Major bump auto-calculated: you logged a Removed entry.'));
+  }
   const { confirmed } = await inquirer.prompt([{
     type: 'list', name: 'confirmed',
     message: `Bump version: ${currentVersion} → ${nextVersion}  [${label}]`,
     choices: [
-      { name: '✔  Yes, proceed', value: true },
-      { name: '✖  No, cancel',   value: false },
+      { name: '✔  Yes, proceed',         value: 'yes' },
+      { name: '✏️   Override bump level',  value: 'override' },
       BACK,
     ],
   }]);
-  return confirmed;
+  return confirmed; // 'yes' | 'override' | '__back'
+}
+
+export async function askBumpLevel() {
+  const { level } = await inquirer.prompt([{
+    type: 'list', name: 'level',
+    message: 'Choose bump level:',
+    choices: [
+      { name: '🔴  major  — breaking changes',           value: 'major' },
+      { name: '🟡  minor  — new features, non-breaking', value: 'minor' },
+      { name: '🟢  patch  — bug fixes, small changes',   value: 'patch' },
+      BACK,
+    ],
+  }]);
+  return level; // 'major' | 'minor' | 'patch' | '__back'
 }
 
 // ─── Ollama fallback ──────────────────────────────────────────────────────────

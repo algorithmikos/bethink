@@ -23,12 +23,14 @@ export async function readPackageJson() {
   }
 }
 
-export function calculateNextVersion(currentVersion, entries, preRelease = null) {
+export function calculateNextVersion(currentVersion, entries, preRelease = null, overrideBump = null) {
   // Highest-priority bump wins: major > minor > patch
   const bumps = entries.map((e) => TYPE_BUMP[e.type] ?? 'patch');
-  const baseType = bumps.includes('major') ? 'major'
+  const autoBump = bumps.includes('major') ? 'major'
     : bumps.includes('minor') ? 'minor'
     : 'patch';
+
+  const baseType = overrideBump ?? autoBump;
 
   const parsed = semver.parse(currentVersion);
   const isAlreadyPreRelease = parsed.prerelease.length > 0;
