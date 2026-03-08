@@ -50,22 +50,28 @@ export async function rephraseMessage(rawMessage, type, model) {
     },
   }[type];
 
-  const prompt = `You are a technical writer maintaining a professional software changelog.
-Your job is to rewrite a raw developer note into a polished changelog entry.
+  const prompt = `Act as a Senior Technical Writer. Rewrite the following developer note into a professional, single-sentence changelog entry.
 
-Rules:
-- One sentence only. No bullet points, no markdown, no punctuation beyond the final period.
-- Start with one of these verbs (pick the most accurate): ${typeGuidance.verbs}.
-- Describe the outcome or the change itself — not the act of doing it.
-- Be specific and concise. Do not pad with filler words.
-- Do not mirror the raw message word-for-word. Actually rewrite it.
-- Return only the final sentence. No preamble, no explanation, no <think> blocks.
+**Constraints:**
 
-Entry type: ${typeGuidance.label}
-Example of good output: "${typeGuidance.example}"
+**Format:** One sentence only. No Markdown, no bullets, and no punctuation except a final period.
 
-Raw note: "${rawMessage}"
-Rewritten changelog entry:`;
+**Syntax:** Start immediately with one of these verbs: [${typeGuidance.verbs}].
+
+**Perspective:** Describe the functional state of the software or the user's new reality. Avoid "Developer-speak" (e.g., instead of "Fixed a bug in the logic," use "Resolves inconsistent UI rendering").
+
+**Economy:** Delete all filler words, adjectives, and redundant phrases. Do not repeat the raw message.
+
+**Output:** Return ONLY the rewritten sentence. No preamble, no quotes, and no commentary.
+
+**Context:**
+
+Entry Category: ${typeGuidance.label}
+
+Style Reference: "${typeGuidance.example}"
+
+**Raw Developer Note:** "${rawMessage}"
+**Changelog Entry:**`;
 
   return await ollamaChat(prompt, model);
 }
@@ -75,16 +81,28 @@ export async function generateCommitAndTag(entries, model) {
     .map((e) => `[${e.type.toUpperCase()}] ${e.rephrased}`)
     .join('\n');
 
-  const prompt = `You are a software engineer writing git messages.
-Based on the following changelog entries, generate two things:
-1. A professional git commit message (subject line max 72 chars, optionally followed by a blank line and a short body)
-2. A git tag annotation message (2-4 sentences summarizing the release)
+  const prompt = `Act as a Principal Software Engineer. Generate a standardized Git commit message and a Release Tag annotation based on the provided changelog entries.
 
-Entries:
+**Git Commit Standards:**
+- **Structure:** <type>: <description>
+- **Types:** Use [feat] for new features, [fix] for bug fixes, [refactor] for code changes, or [major] for breaking changes.
+- **Header:** Maximum 72 characters, lowercase, no period at the end.
+- **Body:** Use a single blank line after the header. Briefly explain the "why" if the entries are complex.
+
+**Tag Annotation Standards:**
+- **Length:** 2-4 concise sentences.
+- **Tone:** Professional and objective. 
+- **Focus:** Summarize the collective impact of this release on the system.
+
+**Input Entries:**
 ${entriesList}
 
-Respond ONLY with valid JSON in this exact shape, no markdown, no thinking, no extra text:
-{"commitMessage": "...", "tagMessage": "..."}`;
+**Response Format:**
+Return ONLY a JSON object. No Markdown blocks, no preamble, no "here is your JSON."
+{
+  "commitMessage": "type: description\n\nOptional body text.",
+  "tagMessage": "Summary sentence one. Summary sentence two."
+}`;
 
   const raw = await ollamaChat(prompt, model, true);
 
