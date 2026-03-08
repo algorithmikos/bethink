@@ -10,33 +10,27 @@ import {
   askRollbackStrategy,
   askEntryAction,
   askMessage,
+  askRephraseChoice,
   askRephrasedReview,
   askCommitTagReview,
   askPreRelease,
   confirmVersionBump,
   askOllamaFallback,
   confirmFinalAction,
+  ENTRY_TYPES,
 } from '../src/prompts.js';
 import { readPackageJson, calculateNextVersion, writeNewVersion } from '../src/versioning.js';
 import { writeChangelog } from '../src/changelog.js';
-import { checkOllamaHealth, rephraseMessage, generateCommitAndTag } from '../src/ollama.js';
+import { checkOllamaHealth, rephraseMessage, generateCommitAndTag, startSpinner } from '../src/ollama.js';
 import {
-  gitAddAll,
-  gitCommit,
-  gitTag,
-  gitRevert,
-  gitResetSoft,
-  getLastCommitHash,
-  gitCheckout,
-  gitCheckoutNew,
-  getCurrentBranch,
-  getLocalBranches,
-  isGitRepo,
+  gitAddAll, gitCommit, gitTag, gitRevert, gitResetSoft,
+  getLastCommitHash, gitCheckout, gitCheckoutNew,
+  getCurrentBranch, getLocalBranches, isGitRepo,
 } from '../src/git.js';
 import { loadConfig } from '../src/config.js';
 import { loadDrafts, saveDraft, clearDrafts, DRAFTS_PATH } from '../src/drafts.js';
 
-const typeIcon = { feature: '✨', fix: '🐛', major: '💥' };
+const typeIcon = Object.fromEntries(Object.entries(ENTRY_TYPES).map(([k, v]) => [k, v.icon]));
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -51,9 +45,7 @@ function printEntries(entries) {
   if (entries.length === 0) return;
   console.log(chalk.bold('  Logged so far:'));
   entries.forEach((e, i) => {
-    console.log(
-      `  ${chalk.gray(`${i + 1}.`)} ${typeIcon[e.type]} ${chalk.dim(`[${e.type}]`)} ${e.rephrased}`
-    );
+    console.log(`  ${chalk.gray(`${i + 1}.`)} ${typeIcon[e.type]} ${chalk.dim(`[${e.type}]`)} ${e.rephrased}`);
   });
   console.log('');
 }
@@ -69,117 +61,31 @@ function buildSummary({ mode, nextVersion, branch, entries, commitMessage, tagMe
       :                   chalk.cyan('Commit + Tag')
     }`,
   ];
-
   if (branch)      lines.push(`  ${chalk.bold('Branch')}          ${chalk.cyan(branch)}`);
   if (nextVersion) lines.push(`  ${chalk.bold('Version')}         ${chalk.cyan(`v${nextVersion}`)}`);
-
   lines.push('', chalk.bold('  Entries:'));
-  entries.forEach((e) =>
-    lines.push(`    ${typeIcon[e.type]} ${chalk.dim(`[${e.type}]`)} ${e.rephrased}`)
-  );
-
-  if (commitMessage) {
-    lines.push('', chalk.bold('  Commit message:'), `    ${chalk.yellow(commitMessage)}`);
-  }
-  if (tagMessage) {
-    lines.push('', chalk.bold('  Tag message:'), `    ${chalk.yellow(tagMessage)}`);
-  }
-
+  entries.forEach((e) => lines.push(`    ${typeIcon[e.type]} ${chalk.dim(`[${e.type}]`)} ${e.rephrased}`));
+  if (commitMessage) lines.push('', chalk.bold('  Commit message:'), `    ${chalk.yellow(commitMessage)}`);
+  if (tagMessage)    lines.push('', chalk.bold('  Tag message:'),    `    ${chalk.yellow(tagMessage)}`);
   lines.push('', chalk.gray('  ─────────────────────────────────────────────────'));
   return lines.join('\n');
 }
 
-// ─── LLM retry helpers ────────────────────────────────────────────────────────
+// ─── States ───────────────────────────────────────────────────────────────────
 
-async function rephraseWithRetry(raw, type, models, activeModel) {
-  let model = activeModel;
-
-  while (true) {
-    process.stdout.write(chalk.gray(`  Polishing with ${chalk.cyan(model)}...`));
-    let rephrased;
-    try {
-      rephrased = await rephraseMessage(raw, type, model);
-      process.stdout.write(chalk.green(' ✔\n'));
-    } catch (err) {
-      process.stdout.write(chalk.red(' ✖\n'));
-      console.log(chalk.yellow(`  LLM error: ${err.message}. Keeping raw message.`));
-      return { rephrased: raw, model };
-    }
-
-    console.log('');
-    const { decision, newModel } = await askRephrasedReview(rephrased, models, model);
-    model = newModel;
-    if (decision === 'keep') return { rephrased, model };
-  }
-}
-
-async function generateCommitTagWithRetry(entries, models, activeModel, includeTag) {
-  let model = activeModel;
-  const fallback = {
-    commitMessage: entries.map((e) => `${e.type}: ${e.rephrased}`).join('; '),
-    tagMessage: includeTag ? entries.map((e) => e.rephrased).join(' ') : null,
-  };
-
-  while (true) {
-    process.stdout.write(chalk.gray(`  Generating messages with ${chalk.cyan(model)}...`));
-    let result;
-    try {
-      result = await generateCommitAndTag(entries, model, includeTag);
-      process.stdout.write(chalk.green(' ✔\n'));
-    } catch (err) {
-      process.stdout.write(chalk.red(' ✖\n'));
-      console.log(chalk.yellow(`  LLM error: ${err.message}. Using fallback messages.`));
-      return fallback;
-    }
-
-    const { decision, newModel } = await askCommitTagReview(
-      result.commitMessage,
-      includeTag ? result.tagMessage : null,
-      models,
-      model,
-    );
-    model = newModel;
-    if (decision === 'keep') return result;
-  }
-}
-
-// ─── Shared: collect entries ──────────────────────────────────────────────────
-
-async function collectEntries(existingEntries, ollamaOk, models, activeModel, projectRoot, activeBranch) {
-  let entries = [...existingEntries];
-
-  while (true) {
-    printEntries(entries);
-    const action = await askEntryAction(entries.length > 0);
-
-    if (action === 'proceed') break;
-
-    if (action === 'save') {
-      await saveDraft(projectRoot, activeBranch, entries, 'pending');
-      console.log('');
-      console.log(chalk.green(`  ✔  ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} saved to drafts.`));
-      console.log(chalk.gray(`  Stored in: ${DRAFTS_PATH}`));
-      console.log(chalk.gray("  Run bethink again when you're ready to continue."));
-      console.log(chalk.gray('  Run bethink --drafts to view saved entries.'));
-      console.log('');
-      process.exit(0);
-    }
-
-    const raw = await askMessage(action);
-    console.log('');
-
-    let rephrased = raw;
-    if (ollamaOk) {
-      const result = await rephraseWithRetry(raw, action, models, activeModel);
-      rephrased = result.rephrased;
-    }
-
-    entries.push({ type: action, raw, rephrased });
-    console.log('');
-  }
-
-  return entries;
-}
+const S = {
+  MODEL:          'MODEL',
+  MODE:           'MODE',
+  BRANCH:         'BRANCH',
+  DRAFT:          'DRAFT',
+  ENTRIES:        'ENTRIES',
+  MESSAGES:       'MESSAGES',
+  RELEASE_TYPE:   'RELEASE_TYPE',
+  VERSION:        'VERSION',
+  FINAL:          'FINAL',
+  EXECUTE:        'EXECUTE',
+  DONE:           'DONE',
+};
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
@@ -192,14 +98,13 @@ async function main() {
   // ── --drafts flag ──
   if (process.argv.includes('--drafts')) {
     const draft = await loadDrafts(projectRoot, currentBranch);
-
     if (!draft) {
       console.log(chalk.gray(`  No saved drafts for this project on branch ${chalk.cyan(currentBranch)}.`));
       console.log(chalk.gray(`  File: ${DRAFTS_PATH}`));
     } else {
-      const shortHash1 = draft.commitHash?.slice(0, 7) ?? '';
+      const shortHash = draft.commitHash?.slice(0, 7) ?? '';
       const statusLabel = draft.status === 'committed'
-        ? chalk.green('committed  ') + chalk.gray('(' + shortHash1 + ')')
+        ? chalk.green('committed  ') + chalk.gray('(' + shortHash + ')')
         : chalk.yellow('pending');
       console.log(chalk.bold('  Saved draft for this project  ') + chalk.gray(`(${DRAFTS_PATH})`));
       console.log(`  Status: ${statusLabel}`);
@@ -223,56 +128,18 @@ async function main() {
   }
 
   let pkg;
-  try {
-    pkg = await readPackageJson();
-  } catch (err) {
+  try { pkg = await readPackageJson(); }
+  catch (err) {
     console.error(chalk.red(`  ✖  ${err.message}`));
     process.exit(1);
   }
 
   const currentVersion = pkg.version;
-
   console.log(`  ${chalk.bold('Project:')}  ${chalk.cyan(pkg.name ?? 'unknown')}`);
   console.log(`  ${chalk.bold('Version:')}  ${chalk.cyan(currentVersion)}`);
   console.log('');
 
-  // ── Model selection ──
-  const config = await loadConfig();
-  const models = config.models;
-  const activeModel = await askModel(models);
-  console.log('');
-
-  // ── Release mode ──
-  const mode = await askReleaseMode();
-  console.log('');
-
-  // ── Branch management ──
-  const allBranches = getLocalBranches();
-  const { action: branchAction, branch: targetBranch } = await askBranch(currentBranch, allBranches);
-
-  if (branchAction === 'switch') {
-    try {
-      gitCheckout(targetBranch);
-      console.log(chalk.green(`  ✔  Switched to branch ${chalk.cyan(targetBranch)}`));
-    } catch (err) {
-      console.error(chalk.red(`  ✖  Failed to switch branch: ${err.message}`));
-      process.exit(1);
-    }
-  } else if (branchAction === 'create') {
-    try {
-      gitCheckoutNew(targetBranch);
-      console.log(chalk.green(`  ✔  Created and switched to branch ${chalk.cyan(targetBranch)}`));
-    } catch (err) {
-      console.error(chalk.red(`  ✖  Failed to create branch: ${err.message}`));
-      process.exit(1);
-    }
-  }
-
-  const activeBranch = branchAction === 'stay' ? currentBranch : targetBranch;
-  console.log(chalk.gray(`  Active branch: ${chalk.cyan(activeBranch)}`));
-  console.log('');
-
-  // ── Ollama health check ──
+  // ── Ollama health check (once, up front) ──
   const ollamaOk = await checkOllamaHealth();
   console.log(ollamaOk
     ? chalk.green('  ✔  Ollama is running.')
@@ -280,183 +147,426 @@ async function main() {
   );
   console.log('');
 
-  // ── Draft handling ──
-  let entries = [];
-  const savedDraft = await loadDrafts(projectRoot, activeBranch);
+  // ── State machine context ──
+  const ctx = {
+    models: [],
+    activeModel: null,
+    mode: null,
+    activeBranch: null,
+    entries: [],
+    commitMessage: null,
+    tagMessage: null,
+    nextVersion: null,
+    preRelease: null,
+    baseType: null,
+  };
 
-  if (savedDraft) {
-    const draftChoice = await askResumeDraft(savedDraft);
+  // ─── State machine loop ───────────────────────────────────────────────────
 
-    if (draftChoice === 'rollback') {
-      const strategy = await askRollbackStrategy();
-      console.log('');
-      try {
-        if (strategy === 'revert') {
-          process.stdout.write(chalk.gray(`  Reverting commit ${savedDraft.commitHash.slice(0, 7)}...`));
-          gitRevert(savedDraft.commitHash);
-          console.log(chalk.green(' ✔'));
-        } else {
-          process.stdout.write(chalk.gray('  Resetting last commit (soft)...'));
-          gitResetSoft();
-          console.log(chalk.green(' ✔'));
+  let state = S.MODEL;
+
+  while (state !== S.DONE) {
+    switch (state) {
+
+      // ── Model selection ──────────────────────────────────────────────────
+      case S.MODEL: {
+        const config = await loadConfig();
+        ctx.models = config.models;
+        ctx.activeModel = await askModel(ctx.models);
+        console.log('');
+        state = S.MODE;
+        break;
+      }
+
+      // ── Release mode ─────────────────────────────────────────────────────
+      case S.MODE: {
+        const result = await askReleaseMode(/* goBack = */ false);
+        if (result === '__back') { state = S.MODEL; break; }
+        ctx.mode = result;
+        console.log('');
+        state = S.BRANCH;
+        break;
+      }
+
+      // ── Branch management ────────────────────────────────────────────────
+      case S.BRANCH: {
+        const allBranches = getLocalBranches();
+        const result = await askBranch(currentBranch, allBranches);
+        if (result.action === '__back') { state = S.MODE; break; }
+
+        if (result.action === 'switch') {
+          try {
+            gitCheckout(result.branch);
+            console.log(chalk.green(`  ✔  Switched to branch ${chalk.cyan(result.branch)}`));
+          } catch (err) {
+            console.error(chalk.red(`  ✖  Failed to switch branch: ${err.message}`));
+            break; // stay on BRANCH state
+          }
+        } else if (result.action === 'create') {
+          try {
+            gitCheckoutNew(result.branch);
+            console.log(chalk.green(`  ✔  Created and switched to branch ${chalk.cyan(result.branch)}`));
+          } catch (err) {
+            console.error(chalk.red(`  ✖  Failed to create branch: ${err.message}`));
+            break; // stay on BRANCH state
+          }
         }
-        await clearDrafts(projectRoot, activeBranch);
-        console.log(chalk.green('  ✔  Draft cleared.'));
+
+        ctx.activeBranch = result.action === 'stay' ? currentBranch : result.branch;
+        console.log(chalk.gray(`  Active branch: ${chalk.cyan(ctx.activeBranch)}`));
         console.log('');
-        console.log(chalk.bold.green('  Rollback complete.'));
-      } catch (err) {
-        console.log('');
-        console.error(chalk.red(`  ✖  Rollback failed: ${err.message}`));
-      }
-      console.log('');
-      process.exit(0);
-    }
-
-    if (draftChoice === 'resume') {
-      entries = savedDraft.entries;
-      const label = savedDraft.status === 'committed'
-        ? chalk.green('resumed  ') + chalk.gray('(previously committed at ' + (savedDraft.commitHash?.slice(0, 7) ?? '') + ')')
-        : chalk.yellow('resumed (pending)');
-      console.log(`  ✔  ${label}\n`);
-    } else {
-      // discard
-      await clearDrafts(projectRoot, activeBranch);
-      console.log(chalk.gray('  Drafts discarded. Starting fresh.\n'));
-    }
-  }
-
-  // ── Collect entries ──
-  entries = await collectEntries(entries, ollamaOk, models, activeModel, projectRoot, activeBranch);
-
-  if (entries.length === 0) {
-    console.log(chalk.yellow('  No entries logged. Exiting.'));
-    process.exit(0);
-  }
-
-  // ── Generate LLM messages ──
-  const includeTag = mode === 'tag' || mode === 'both';
-  const includeCommit = mode === 'commit' || mode === 'both';
-
-  let commitMessage = entries.map((e) => `${e.type}: ${e.rephrased}`).join('; ');
-  let tagMessage = includeTag ? entries.map((e) => e.rephrased).join(' ') : null;
-
-  if (ollamaOk) {
-    console.log('');
-    const result = await generateCommitTagWithRetry(entries, models, activeModel, includeTag);
-    if (includeCommit) commitMessage = result.commitMessage;
-    if (includeTag)    tagMessage    = result.tagMessage;
-  } else {
-    const useFallback = await askOllamaFallback();
-    if (!useFallback) {
-      console.log(chalk.yellow('  Exiting. Start Ollama and try again.'));
-      process.exit(0);
-    }
-  }
-
-  // ── Version bump (tag modes only) ──
-  let nextVersion = null;
-
-  if (includeTag) {
-    const preRelease = await askPreRelease();
-    console.log('');
-    const versionResult = calculateNextVersion(currentVersion, entries, preRelease);
-    nextVersion = versionResult.nextVersion;
-    const confirmed = await confirmVersionBump(
-      currentVersion, nextVersion, versionResult.baseType, preRelease
-    );
-    if (!confirmed) {
-      console.log(chalk.yellow('  Version bump cancelled. Exiting.'));
-      process.exit(0);
-    }
-  }
-
-  // ── Final summary + confirm ──
-  const summary = buildSummary({
-    mode,
-    nextVersion,
-    branch: activeBranch,
-    entries,
-    commitMessage: includeCommit ? commitMessage : null,
-    tagMessage,
-  });
-  const proceed = await confirmFinalAction(summary);
-
-  if (!proceed) {
-    console.log(chalk.yellow('  Cancelled. Nothing was written.'));
-    process.exit(0);
-  }
-
-  // ── Execute ──
-  console.log('');
-
-  try {
-    if (includeTag) {
-      process.stdout.write(chalk.gray('  Writing changelog...'));
-      await writeChangelog(nextVersion, entries);
-      console.log(chalk.green(' ✔'));
-
-      process.stdout.write(chalk.gray('  Bumping package.json...'));
-      await writeNewVersion(nextVersion);
-      console.log(chalk.green(' ✔'));
-    }
-
-    if (includeCommit) {
-      process.stdout.write(chalk.gray('  Running git add ...'));
-      gitAddAll();
-      console.log(chalk.green(' ✔'));
-
-      process.stdout.write(chalk.gray('  Committing...'));
-      gitCommit(commitMessage);
-      console.log(chalk.green(' ✔'));
-
-      const hash = getLastCommitHash();
-
-      if (mode === 'commit') {
-        // Save entries as a committed draft so they feed into changelog + tag later
-        await saveDraft(projectRoot, activeBranch, entries, 'committed', hash);
-        console.log('');
-        console.log(chalk.bold.green('  ✔  Committed successfully!'));
-        console.log(chalk.gray(`  Hash: ${hash.slice(0, 7)}`));
-        console.log(chalk.gray(`  Entries saved to drafts for when you're ready to tag.`));
-        console.log(chalk.gray(`  File: ${DRAFTS_PATH}`));
-        console.log('');
-        process.exit(0);
-      }
-    }
-
-    if (includeTag) {
-      // tag-only: git add + commit the version bump files first
-      if (mode === 'tag') {
-        process.stdout.write(chalk.gray('  Staging version files...'));
-        gitAddAll();
-        console.log(chalk.green(' ✔'));
-
-        process.stdout.write(chalk.gray('  Committing version bump...'));
-        gitCommit(`chore: bump version to ${nextVersion}`);
-        console.log(chalk.green(' ✔'));
+        state = S.DRAFT;
+        break;
       }
 
-      process.stdout.write(chalk.gray(`  Tagging v${nextVersion}...`));
-      gitTag(nextVersion, tagMessage);
-      console.log(chalk.green(' ✔'));
-    }
+      // ── Draft handling ───────────────────────────────────────────────────
+      case S.DRAFT: {
+        ctx.entries = [];
+        const savedDraft = await loadDrafts(projectRoot, ctx.activeBranch);
 
-    await clearDrafts(projectRoot, activeBranch);
+        if (!savedDraft) { state = S.ENTRIES; break; }
 
-    console.log('');
-    if (mode === 'both') {
-      console.log(chalk.bold.green(`  🎉  Released v${nextVersion} successfully!`));
-    } else if (mode === 'tag') {
-      console.log(chalk.bold.green(`  🏷   Tagged v${nextVersion} successfully!`));
+        const draftChoice = await askResumeDraft(savedDraft);
+
+        if (draftChoice === '__back') { state = S.BRANCH; break; }
+
+        if (draftChoice === 'rollback') {
+          const strategy = await askRollbackStrategy();
+          console.log('');
+          try {
+            if (strategy === 'revert') {
+              const spinner = startSpinner(`Reverting commit ${savedDraft.commitHash.slice(0, 7)}...`);
+              gitRevert(savedDraft.commitHash);
+              spinner.stop(true);
+            } else {
+              const spinner = startSpinner('Resetting last commit (soft)...');
+              gitResetSoft();
+              spinner.stop(true);
+            }
+            await clearDrafts(projectRoot, ctx.activeBranch);
+            console.log(chalk.green('  ✔  Draft cleared.'));
+            console.log('');
+            console.log(chalk.bold.green('  Rollback complete.'));
+          } catch (err) {
+            console.log('');
+            console.error(chalk.red(`  ✖  Rollback failed: ${err.message}`));
+          }
+          console.log('');
+          process.exit(0);
+        }
+
+        if (draftChoice === 'resume') {
+          ctx.entries = savedDraft.entries;
+          const label = savedDraft.status === 'committed'
+            ? chalk.green('resumed  ') + chalk.gray('(previously committed at ' + (savedDraft.commitHash?.slice(0, 7) ?? '') + ')')
+            : chalk.yellow('resumed (pending)');
+          console.log(`  ✔  ${label}\n`);
+        } else {
+          await clearDrafts(projectRoot, ctx.activeBranch);
+          console.log(chalk.gray('  Drafts discarded. Starting fresh.\n'));
+        }
+
+        state = S.ENTRIES;
+        break;
+      }
+
+      // ── Entry collection loop ────────────────────────────────────────────
+      case S.ENTRIES: {
+        printEntries(ctx.entries);
+        const action = await askEntryAction(ctx.entries.length > 0);
+
+        if (action === '__back') {
+          ctx.entries = []; // discard session entries, not saved drafts
+          state = S.BRANCH;
+          break;
+        }
+
+        if (action === 'proceed') {
+          if (ctx.entries.length === 0) {
+            console.log(chalk.yellow('  No entries logged. Add at least one before proceeding.\n'));
+            break; // stay on ENTRIES
+          }
+          state = S.MESSAGES;
+          break;
+        }
+
+        if (action === 'save') {
+          await saveDraft(projectRoot, ctx.activeBranch, ctx.entries, 'pending');
+          console.log('');
+          console.log(chalk.green(`  ✔  ${ctx.entries.length} entr${ctx.entries.length === 1 ? 'y' : 'ies'} saved to drafts.`));
+          console.log(chalk.gray(`  Stored in: ${DRAFTS_PATH}`));
+          console.log(chalk.gray("  Run bethink again when you're ready to continue."));
+          console.log(chalk.gray('  Run bethink --drafts to view saved entries.'));
+          console.log('');
+          process.exit(0);
+        }
+
+        // It's an entry type — collect message + optional rephrase
+        const raw = await askMessage(action);
+        console.log('');
+
+        let rephrased = raw;
+
+        if (ollamaOk) {
+          const rephraseChoice = await askRephraseChoice();
+
+          if (rephraseChoice === 'rephrase') {
+            let model = ctx.activeModel;
+            let done = false;
+
+            while (!done) {
+              const spinner = startSpinner(`Rephrasing with ${model}...`);
+              let result;
+              try {
+                result = await rephraseMessage(raw, action, model);
+                spinner.stop(true);
+              } catch (err) {
+                spinner.stop(false);
+                console.log(chalk.yellow(`  LLM error: ${err.message}`));
+                const { decision, newModel } = await askLLMError(ctx.models, model);
+                if (decision === 'retry') { model = newModel; continue; }
+                if (decision === 'raw')   { done = true; break; }
+                if (decision === '__back') { break; } // back = skip rephrase entirely
+              }
+
+              if (result) {
+                console.log('');
+                console.log(`  → ${chalk.white(result)}`);
+                console.log('');
+                const { decision, newModel } = await askRephrasedReview(ctx.models, model);
+                model = newModel;
+                if (decision === 'keep') { rephrased = result; done = true; }
+                // retry: loop again
+              }
+            }
+          }
+        }
+
+        ctx.entries.push({ type: action, raw, rephrased });
+        console.log('');
+        // Stay on ENTRIES state for next entry
+        break;
+      }
+
+      // ── Generate commit + tag messages ───────────────────────────────────
+      case S.MESSAGES: {
+        const includeTag    = ctx.mode === 'tag'  || ctx.mode === 'both';
+        const includeCommit = ctx.mode === 'commit' || ctx.mode === 'both';
+
+        // Fallback values
+        ctx.commitMessage = ctx.entries.map((e) => `${e.type}: ${e.raw}`).join('; ');
+        ctx.tagMessage    = includeTag ? ctx.entries.map((e) => e.raw).join('. ') : null;
+
+        if (!ollamaOk) {
+          const useFallback = await askOllamaFallback();
+          if (!useFallback) { state = S.ENTRIES; break; }
+          state = includeTag ? S.RELEASE_TYPE : S.FINAL;
+          break;
+        }
+
+        let model = ctx.activeModel;
+        let generated = false;
+
+        while (!generated) {
+          const spinner = startSpinner(`Generating messages with ${model}...`);
+          let result;
+          try {
+            result = await generateCommitAndTag(ctx.entries, model, includeTag);
+            spinner.stop(true);
+          } catch (err) {
+            spinner.stop(false);
+            console.log(chalk.yellow(`  LLM error: ${err.message}`));
+            const { decision, newModel } = await askLLMError(ctx.models, model);
+            if (decision === 'retry')   { model = newModel; continue; }
+            if (decision === 'raw')     { generated = true; break; } // use fallback
+            if (decision === '__back')  { state = S.ENTRIES; break; }
+          }
+
+          if (result) {
+            console.log('');
+            console.log('  Commit message:');
+            console.log(`    ${chalk.yellow(result.commitMessage)}`);
+            if (includeTag && result.tagMessage) {
+              console.log('');
+              console.log('  Tag message:');
+              console.log(`    ${chalk.yellow(result.tagMessage)}`);
+            }
+            console.log('');
+
+            const { decision, newModel } = await askCommitTagReview(ctx.models, model);
+            model = newModel;
+
+            if (decision === 'keep') {
+              if (includeCommit) ctx.commitMessage = result.commitMessage;
+              if (includeTag)    ctx.tagMessage    = result.tagMessage;
+              generated = true;
+            } else if (decision === '__back') {
+              state = S.ENTRIES;
+              break;
+            }
+            // retry: loop again
+          }
+        }
+
+        if (state === S.ENTRIES) break; // went back
+        state = includeTag ? S.RELEASE_TYPE : S.FINAL;
+        break;
+      }
+
+      // ── Pre-release type ─────────────────────────────────────────────────
+      case S.RELEASE_TYPE: {
+        const result = await askPreRelease();
+        if (result === '__back') { state = S.MESSAGES; break; }
+        ctx.preRelease = result;
+        console.log('');
+        state = S.VERSION;
+        break;
+      }
+
+      // ── Version bump confirmation ────────────────────────────────────────
+      case S.VERSION: {
+        const { nextVersion, baseType } = calculateNextVersion(currentVersion, ctx.entries, ctx.preRelease);
+        ctx.nextVersion = nextVersion;
+        ctx.baseType    = baseType;
+        const confirmed = await confirmVersionBump(currentVersion, nextVersion, baseType, ctx.preRelease);
+        if (confirmed === '__back') { state = S.RELEASE_TYPE; break; }
+        if (!confirmed) { state = S.RELEASE_TYPE; break; }
+        state = S.FINAL;
+        break;
+      }
+
+      // ── Final summary + confirm ──────────────────────────────────────────
+      case S.FINAL: {
+        const includeCommit = ctx.mode === 'commit' || ctx.mode === 'both';
+        const summary = buildSummary({
+          mode: ctx.mode,
+          nextVersion: ctx.nextVersion,
+          branch: ctx.activeBranch,
+          entries: ctx.entries,
+          commitMessage: includeCommit ? ctx.commitMessage : null,
+          tagMessage: ctx.tagMessage,
+        });
+        const confirmed = await confirmFinalAction(summary);
+        if (confirmed === '__back') { state = S.MESSAGES; break; }
+        if (!confirmed) {
+          console.log(chalk.yellow('  Cancelled. Nothing was written.'));
+          process.exit(0);
+        }
+        state = S.EXECUTE;
+        break;
+      }
+
+      // ── Execute ──────────────────────────────────────────────────────────
+      case S.EXECUTE: {
+        const includeTag    = ctx.mode === 'tag'  || ctx.mode === 'both';
+        const includeCommit = ctx.mode === 'commit' || ctx.mode === 'both';
+        console.log('');
+
+        try {
+          if (includeTag) {
+            const s1 = startSpinner('Writing changelog...');
+            await writeChangelog(ctx.nextVersion, ctx.entries);
+            s1.stop(true);
+
+            const s2 = startSpinner('Bumping package.json...');
+            await writeNewVersion(ctx.nextVersion);
+            s2.stop(true);
+          }
+
+          if (includeCommit) {
+            const s3 = startSpinner('Running git add ...');
+            gitAddAll();
+            s3.stop(true);
+
+            const s4 = startSpinner('Committing...');
+            gitCommit(ctx.commitMessage);
+            s4.stop(true);
+
+            const hash = getLastCommitHash();
+
+            if (ctx.mode === 'commit') {
+              await saveDraft(projectRoot, ctx.activeBranch, ctx.entries, 'committed', hash);
+              console.log('');
+              console.log(chalk.bold.green('  ✔  Committed successfully!'));
+              console.log(chalk.gray(`  Hash: ${hash.slice(0, 7)}`));
+              console.log(chalk.gray("  Entries saved to drafts for when you're ready to tag."));
+              console.log(chalk.gray(`  File: ${DRAFTS_PATH}`));
+              console.log('');
+              process.exit(0);
+            }
+          }
+
+          if (includeTag) {
+            if (ctx.mode === 'tag') {
+              const s5 = startSpinner('Staging version files...');
+              gitAddAll();
+              s5.stop(true);
+
+              const s6 = startSpinner('Committing version bump...');
+              gitCommit(`chore: bump version to ${ctx.nextVersion}`);
+              s6.stop(true);
+            }
+
+            const s7 = startSpinner(`Tagging v${ctx.nextVersion}...`);
+            gitTag(ctx.nextVersion, ctx.tagMessage);
+            s7.stop(true);
+          }
+
+          await clearDrafts(projectRoot, ctx.activeBranch);
+
+          console.log('');
+          if (ctx.mode === 'both') {
+            console.log(chalk.bold.green(`  🎉  Released v${ctx.nextVersion} successfully!`));
+          } else if (ctx.mode === 'tag') {
+            console.log(chalk.bold.green(`  🏷   Tagged v${ctx.nextVersion} successfully!`));
+          }
+          console.log(chalk.gray(`  Branch: ${ctx.activeBranch}`));
+          console.log(chalk.gray("  Don't forget to push: git push && git push --tags"));
+          console.log('');
+
+        } catch (err) {
+          console.log('');
+          console.error(chalk.red(`  ✖  ${err.message}`));
+          process.exit(1);
+        }
+
+        state = S.DONE;
+        break;
+      }
     }
-    console.log(chalk.gray(`  Branch: ${activeBranch}`));
-    console.log(chalk.gray("  Don't forget to push: git push && git push --tags"));
-    console.log('');
-  } catch (err) {
-    console.log('');
-    console.error(chalk.red(`  ✖  ${err.message}`));
-    process.exit(1);
   }
+}
+
+// ─── LLM error prompt (used inline in state machine) ─────────────────────────
+
+async function askLLMError(models, currentModel) {
+  const { default: inquirer } = await import('inquirer');
+  const choices = [
+    { name: '↺  Retry with same model', value: 'retry' },
+    { name: '📝  Proceed with raw message', value: 'raw' },
+    { name: '◀  Go back', value: '__back' },
+  ];
+  if (models.length > 1) {
+    choices.splice(1, 0, { name: '⇄  Retry with different model', value: 'switch' });
+  }
+
+  const { decision } = await inquirer.prompt([{
+    type: 'list', name: 'decision',
+    message: 'What would you like to do?',
+    choices,
+  }]);
+
+  if (decision === 'switch') {
+    const others = models.filter((m) => m !== currentModel);
+    const { model } = await inquirer.prompt([{
+      type: 'list', name: 'model',
+      message: 'Switch to which model?',
+      choices: others,
+    }]);
+    return { decision: 'retry', newModel: model };
+  }
+
+  return { decision, newModel: currentModel };
 }
 
 main().catch((err) => {

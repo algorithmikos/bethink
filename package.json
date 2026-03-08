@@ -1,6 +1,6 @@
 {
   "name": "bethink",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "description": "Interactive CLI for versioning, changelog, commit, and tag automation with LLM polish",
   "type": "module",
   "bin": {

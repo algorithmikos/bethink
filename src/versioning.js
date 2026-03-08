@@ -4,6 +4,16 @@ import semver from 'semver';
 
 const PKG_PATH = join(process.cwd(), 'package.json');
 
+// Semver impact per Keep a Changelog type
+const TYPE_BUMP = {
+  added:      'minor',
+  changed:    'minor',
+  deprecated: 'minor',
+  removed:    'major',  // breaking — always major
+  fixed:      'patch',
+  security:   'patch',
+};
+
 export async function readPackageJson() {
   try {
     const raw = await readFile(PKG_PATH, 'utf-8');
@@ -14,9 +24,11 @@ export async function readPackageJson() {
 }
 
 export function calculateNextVersion(currentVersion, entries, preRelease = null) {
-  const hasMajor = entries.some((e) => e.type === 'major');
-  const hasFeature = entries.some((e) => e.type === 'feature');
-  const baseType = hasMajor ? 'major' : hasFeature ? 'minor' : 'patch';
+  // Highest-priority bump wins: major > minor > patch
+  const bumps = entries.map((e) => TYPE_BUMP[e.type] ?? 'patch');
+  const baseType = bumps.includes('major') ? 'major'
+    : bumps.includes('minor') ? 'minor'
+    : 'patch';
 
   const parsed = semver.parse(currentVersion);
   const isAlreadyPreRelease = parsed.prerelease.length > 0;
@@ -25,25 +37,16 @@ export function calculateNextVersion(currentVersion, entries, preRelease = null)
   let nextVersion;
 
   if (!preRelease) {
-    // Targeting stable
     if (isAlreadyPreRelease) {
-      // Promote pre-release to stable: strip the pre-release tag
-      // e.g. 1.3.0-beta.2 → 1.3.0
       nextVersion = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
     } else {
       nextVersion = semver.inc(currentVersion, baseType);
     }
   } else if (isAlreadyPreRelease && currentPreId === preRelease) {
-    // Same pre-release identifier → just bump the pre-release number
-    // e.g. 1.3.0-beta.0 → 1.3.0-beta.1
     nextVersion = semver.inc(currentVersion, 'prerelease', preRelease);
   } else if (isAlreadyPreRelease && currentPreId !== preRelease) {
-    // Different pre-release identifier → switch tag, keep base version
-    // e.g. 1.3.0-beta.1 → 1.3.0-rc.0
     nextVersion = `${parsed.major}.${parsed.minor}.${parsed.patch}-${preRelease}.0`;
   } else {
-    // Fresh pre-release from a stable version
-    // e.g. 1.2.3 → 1.3.0-beta.0
     nextVersion = semver.inc(currentVersion, `pre${baseType}`, preRelease);
   }
 

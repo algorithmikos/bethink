@@ -1,5 +1,31 @@
 const OLLAMA_BASE_URL = 'http://localhost:11434';
 
+// ─── Spinner ──────────────────────────────────────────────────────────────────
+
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+export function startSpinner(label) {
+  let i = 0;
+  const interval = setInterval(() => {
+    process.stdout.write(`\r  ${chalk_cyan(SPINNER_FRAMES[i % SPINNER_FRAMES.length])}  ${label}`);
+    i++;
+  }, 80);
+
+  return {
+    stop(success = true) {
+      clearInterval(interval);
+      const icon = success ? '✔' : '✖';
+      const color = success ? '\x1b[32m' : '\x1b[31m';
+      process.stdout.write(`\r  ${color}${icon}\x1b[0m  ${label}\n`);
+    },
+  };
+}
+
+// Minimal chalk-free cyan for use before chalk is available
+function chalk_cyan(s) { return `\x1b[36m${s}\x1b[0m`; }
+
+// ─── Core request ─────────────────────────────────────────────────────────────
+
 async function ollamaChat(prompt, model, expectJson = false) {
   const response = await fetch(`${OLLAMA_BASE_URL}/api/generate`, {
     method: 'POST',
@@ -22,6 +48,8 @@ async function ollamaChat(prompt, model, expectJson = false) {
     .trim();
 }
 
+// ─── Public API ───────────────────────────────────────────────────────────────
+
 export async function checkOllamaHealth() {
   try {
     const res = await fetch(`${OLLAMA_BASE_URL}/api/tags`, { signal: AbortSignal.timeout(3000) });
@@ -33,76 +61,77 @@ export async function checkOllamaHealth() {
 
 export async function rephraseMessage(rawMessage, type, model) {
   const typeGuidance = {
-    feature: {
-      label: 'new feature',
-      verbs: 'Added, Introduced, Implemented, Exposed, Enabled',
+    added: {
+      label: 'new feature or addition',
+      verbs: 'Added, Introduced, Implemented, Enabled, Exposed',
       example: 'Added paginated export support to the Reports dashboard.',
     },
-    fix: {
+    changed: {
+      label: 'change to existing functionality (improvement, refactor, integration)',
+      verbs: 'Updated, Improved, Refactored, Integrated, Replaced, Reorganized, Enhanced',
+      example: 'Improved performance of the search index by switching to a trie-based structure.',
+    },
+    deprecated: {
+      label: 'deprecation of a feature',
+      verbs: 'Deprecated, Marked, Flagged',
+      example: 'Deprecated the legacy CSV export endpoint in favor of the new streaming API.',
+    },
+    removed: {
+      label: 'removal of a feature',
+      verbs: 'Removed, Dropped, Eliminated, Deleted',
+      example: 'Removed the unused legacy authentication middleware.',
+    },
+    fixed: {
       label: 'bug fix',
       verbs: 'Fixed, Resolved, Corrected, Prevented, Restored',
       example: 'Fixed missing loading indicator on the Admin Users page.',
     },
-    major: {
-      label: 'major / breaking change',
-      verbs: 'Migrated, Replaced, Redesigned, Refactored, Removed, Upgraded',
-      example: 'Migrated authentication layer from JWT to OAuth 2.0.',
+    security: {
+      label: 'security fix or improvement',
+      verbs: 'Patched, Fixed, Resolved, Hardened, Secured, Addressed',
+      example: 'Patched SQL injection vulnerability in the user search endpoint.',
     },
   }[type];
 
-  const prompt = `Act as a Senior Technical Writer. Rewrite the following developer note into a professional, single-sentence changelog entry.
+  const prompt = `You are a technical writer maintaining a professional software changelog.
+Your job is to rewrite a raw developer note into a polished changelog entry aimed at end users and stakeholders.
 
-**Constraints:**
+Rules:
+- One sentence only. No bullet points, no markdown, no punctuation beyond the final period.
+- Start with one of these verbs (pick the most accurate): ${typeGuidance.verbs}.
+- Describe the outcome or the change itself — not the act of doing it.
+- Be specific and concise. Do not pad with filler words.
+- Do not mirror the raw message word-for-word. Actually rewrite it.
+- Return only the final sentence. No preamble, no explanation, no <think> blocks.
 
-**Format:** One sentence only. No Markdown, no bullets, and no punctuation except a final period.
+Entry type: ${typeGuidance.label}
+Example of good output: "${typeGuidance.example}"
 
-**Syntax:** Start immediately with one of these verbs: [${typeGuidance.verbs}].
-
-**Perspective:** Describe the functional state of the software or the user's new reality. Avoid "Developer-speak" (e.g., instead of "Fixed a bug in the logic," use "Resolves inconsistent UI rendering").
-
-**Economy:** Delete all filler words, adjectives, and redundant phrases. Do not repeat the raw message.
-
-**Output:** Return ONLY the rewritten sentence. No preamble, no quotes, and no commentary.
-
-**Context:**
-
-Entry Category: ${typeGuidance.label}
-
-Style Reference: "${typeGuidance.example}"
-
-**Raw Developer Note:** "${rawMessage}"
-**Changelog Entry:**`;
+Raw note: "${rawMessage}"
+Rewritten changelog entry:`;
 
   return await ollamaChat(prompt, model);
 }
 
-export async function generateCommitAndTag(entries, model) {
+export async function generateCommitAndTag(entries, model, includeTag = true) {
   const entriesList = entries
-    .map((e) => `[${e.type.toUpperCase()}] ${e.rephrased}`)
+    .map((e) => `[${e.type.toUpperCase()}] ${e.raw}`)
     .join('\n');
 
-  const prompt = `Act as a Principal Software Engineer. Generate a standardized Git commit message and a Release Tag annotation based on the provided changelog entries.
+  const tagInstruction = includeTag
+    ? `2. A git tag annotation message: 2-4 terse technical sentences summarizing what changed, written for developers reading git log.`
+    : `2. tagMessage: leave this as an empty string "".`;
 
-**Git Commit Standards:**
-- **Structure:** <type>: <description>
-- **Types:** Use [feat] for new features, [fix] for bug fixes, [refactor] for code changes, or [major] for breaking changes.
-- **Header:** Maximum 72 characters, lowercase, no period at the end.
-- **Body:** Use a single blank line after the header. Briefly explain the "why" if the entries are complex.
+  const prompt = `You are a software engineer writing git messages for a developer audience.
+Based on the following raw change notes, generate:
+1. A git commit message: conventional commit format preferred, subject line max 72 chars, optional short body. Technical and direct.
+${tagInstruction}
 
-**Tag Annotation Standards:**
-- **Length:** 2-4 concise sentences.
-- **Tone:** Professional and objective. 
-- **Focus:** Summarize the collective impact of this release on the system.
-
-**Input Entries:**
+Raw notes:
 ${entriesList}
 
-**Response Format:**
-Return ONLY a JSON object. No Markdown blocks, no preamble, no "here is your JSON."
-{
-  "commitMessage": "type: description\n\nOptional body text.",
-  "tagMessage": "Summary sentence one. Summary sentence two."
-}`;
+Respond ONLY with valid JSON, no markdown, no thinking, no extra text:
+{"commitMessage": "...", "tagMessage": "..."}`;
 
   const raw = await ollamaChat(prompt, model, true);
 
@@ -113,8 +142,8 @@ Return ONLY a JSON object. No Markdown blocks, no preamble, no "here is your JSO
     const commitMatch = raw.match(/"commitMessage"\s*:\s*"([^"]+)"/);
     const tagMatch = raw.match(/"tagMessage"\s*:\s*"([^"]+)"/);
     return {
-      commitMessage: commitMatch?.[1] ?? 'chore: release new version',
-      tagMessage: tagMatch?.[1] ?? entries.map((e) => e.rephrased).join(' '),
+      commitMessage: commitMatch?.[1] ?? 'chore: update codebase',
+      tagMessage: tagMatch?.[1] ?? entries.map((e) => e.raw).join('. '),
     };
   }
 }

@@ -12,11 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 `;
 
+// Canonical Keep a Changelog section order
+const SECTION_ORDER = ['added', 'changed', 'deprecated', 'removed', 'fixed', 'security'];
+
+const SECTION_LABELS = {
+  added:      'Added',
+  changed:    'Changed',
+  deprecated: 'Deprecated',
+  removed:    'Removed',
+  fixed:      'Fixed',
+  security:   'Security',
+};
+
 export async function readChangelog() {
   try {
     return await readFile(CHANGELOG_PATH, 'utf-8');
   } catch {
-    return null; // File doesn't exist yet
+    return null;
   }
 }
 
@@ -24,38 +36,24 @@ export async function writeChangelog(version, entries) {
   const existing = await readChangelog();
   const date = new Date().toISOString().split('T')[0];
 
-  // Group entries by type
-  const features = entries.filter((e) => e.type === 'feature');
-  const fixes = entries.filter((e) => e.type === 'fix');
-  const majors = entries.filter((e) => e.type === 'major');
-
   let block = `## [${version}] - ${date}\n`;
 
-  if (majors.length > 0) {
-    block += `\n### Changed\n`;
-    majors.forEach((e) => (block += `- ${e.rephrased}\n`));
-  }
-  if (features.length > 0) {
-    block += `\n### Added\n`;
-    features.forEach((e) => (block += `- ${e.rephrased}\n`));
-  }
-  if (fixes.length > 0) {
-    block += `\n### Fixed\n`;
-    fixes.forEach((e) => (block += `- ${e.rephrased}\n`));
+  for (const type of SECTION_ORDER) {
+    const group = entries.filter((e) => e.type === type);
+    if (group.length === 0) continue;
+    block += `\n### ${SECTION_LABELS[type]}\n`;
+    group.forEach((e) => (block += `- ${e.rephrased}\n`));
   }
 
   block += '\n';
 
   let content;
   if (!existing) {
-    // Create fresh changelog
     content = HEADER + block;
   } else if (existing.includes('## [')) {
-    // Insert after the header, before the first version block
     const insertIndex = existing.indexOf('## [');
     content = existing.slice(0, insertIndex) + block + existing.slice(insertIndex);
   } else {
-    // Append to whatever exists
     content = existing.trimEnd() + '\n\n' + block;
   }
 
