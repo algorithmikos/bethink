@@ -1,25 +1,41 @@
 import inquirer from 'inquirer';
 import chalk from 'chalk';
-
-function dim(s) { return `(${s})`; }
+import { providerLabel } from './providers.js';
 
 const BACK = { name: '◀  Go back', value: '__back' };
 
-// ─── Model selection ──────────────────────────────────────────────────────────
+// ─── Provider selection ───────────────────────────────────────────────────────
 
-export async function askModel(models) {
-  if (models.length === 1) return models[0];
-
-  const { model } = await inquirer.prompt([{
-    type: 'list', name: 'model',
-    message: 'Which model would you like to use?',
-    choices: models.map((m, i) => ({
-      name: i === 0 ? `${m}  ${dim('default')}` : m,
-      value: m,
+export async function askProvider(providers) {
+  if (providers.length === 1) return providers[0];
+  const { idx } = await inquirer.prompt([{
+    type: 'list', name: 'idx',
+    message: 'Which AI provider would you like to use?',
+    choices: providers.map((p, i) => ({
+      name: i === 0 ? `${providerLabel(p)}  (default)` : providerLabel(p),
+      value: i,
     })),
-    default: models[0],
   }]);
-  return model;
+  return providers[idx];
+}
+
+// ─── Package selection ────────────────────────────────────────────────────────
+
+export async function askPackages(packages, defaultNames) {
+  if (packages.length === 0) return [];
+  if (packages.length === 1) return [packages[0].name];
+
+  const { selected } = await inquirer.prompt([{
+    type: 'checkbox', name: 'selected',
+    message: 'Which packages does this release touch?',
+    choices: packages.map((p) => ({
+      name: p.name,
+      value: p.name,
+      checked: defaultNames.includes(p.name),
+    })),
+    validate: (v) => v.length > 0 || 'Select at least one package.',
+  }]);
+  return selected;
 }
 
 // ─── Release mode ─────────────────────────────────────────────────────────────
@@ -29,9 +45,10 @@ export async function askReleaseMode() {
     type: 'list', name: 'mode',
     message: 'What would you like to do?',
     choices: [
-      { name: '📝  Commit only  — save work, log notes, no version yet', value: 'commit' },
-      { name: '🏷   Tag only    — cut a version from existing commits',   value: 'tag' },
-      { name: '🚀  Commit + Tag — full release in one shot',              value: 'both' },
+      { name: '📦  Commit + Bump  — bump version, write changelog, commit (build later)', value: 'commit-bump' },
+      { name: '🏷   Tag only      — cut a tag from a prior commit+bump session',          value: 'tag' },
+      { name: '🚀  Commit + Tag   — full release in one shot (no build step needed)',      value: 'both' },
+      { name: '📝  Commit only    — commit without any version changes',                  value: 'commit' },
       BACK,
     ],
   }]);
@@ -70,7 +87,6 @@ export async function askBranch(currentBranch, existingBranches) {
     return { action: 'switch', branch };
   }
 
-  // create
   const { branch } = await inquirer.prompt([{
     type: 'input', name: 'branch',
     message: 'New branch name (leave empty to go back):',
@@ -83,25 +99,29 @@ export async function askBranch(currentBranch, existingBranches) {
 // ─── Draft handling ───────────────────────────────────────────────────────────
 
 export async function askResumeDraft(draft) {
-  const count = draft.entries.length;
+  const count       = draft.allEntries?.length ?? draft.entries.length;
   const statusLabel = draft.status === 'committed'
     ? `committed (hash: ${draft.commitHash?.slice(0, 7)})`
     : 'pending (not yet committed)';
 
+  const versionInfo = draft.nextVersion && Object.keys(draft.nextVersion).length > 0
+    ? '  Version already bumped: ' + Object.entries(draft.nextVersion).map(([k, v]) => `${k}@${v}`).join(', ')
+    : '';
+
+  if (versionInfo) console.log(chalk.cyan(versionInfo));
+
   const choices = [
-    { name: `📂  Resume ${count} saved entr${count === 1 ? 'y' : 'ies'}  ${dim(statusLabel)}`, value: 'resume' },
+    { name: `📂  Resume  ${count} accumulated entr${count === 1 ? 'y' : 'ies'}  (${statusLabel})`, value: 'resume' },
     { name: '🗑   Discard and start fresh', value: 'discard' },
   ];
-
   if (draft.status === 'committed' && draft.commitHash) {
     choices.push({ name: '↩  Roll back the associated commit', value: 'rollback' });
   }
-
   choices.push(BACK);
 
   const { choice } = await inquirer.prompt([{
     type: 'list', name: 'choice',
-    message: 'You have a saved draft for this project. What would you like to do?',
+    message: 'You have a saved draft for this project on this branch.',
     choices,
   }]);
   return choice;
@@ -112,8 +132,8 @@ export async function askRollbackStrategy() {
     type: 'list', name: 'strategy',
     message: 'How would you like to roll back?',
     choices: [
-      { name: '🔄  git revert  — create a new undo-commit  (safe for shared/pushed branches)', value: 'revert' },
-      { name: '⏪  git reset --soft  — erase the commit, keep changes staged  (private branches only)', value: 'reset' },
+      { name: '🔄  git revert  — safe for shared/pushed branches', value: 'revert' },
+      { name: '⏪  git reset --soft  — private branches only',      value: 'reset' },
     ],
   }]);
   return strategy;
@@ -134,16 +154,13 @@ export async function askEntryAction(hasEntries) {
   const choices = Object.entries(ENTRY_TYPES).map(([value, { icon, label }]) => ({
     name: `${icon}  ${label}`, value,
   }));
-
   if (hasEntries) {
     choices.push(
       { name: '💾  Save drafts and exit', value: 'save' },
       { name: '🚀  Proceed', value: 'proceed' },
     );
   }
-
   choices.push(BACK);
-
   const { action } = await inquirer.prompt([{
     type: 'list', name: 'action',
     message: hasEntries ? 'What would you like to add next?' : 'What would you like to log?',
@@ -154,44 +171,67 @@ export async function askEntryAction(hasEntries) {
 
 export async function askMessage(type) {
   const prompts = {
-    added:      'Describe the new feature or addition',
-    changed:    'Describe the change or improvement',
-    deprecated: 'Describe what is being deprecated',
-    removed:    'Describe what was removed',
-    fixed:      'Describe the bug that was fixed',
-    security:   'Describe the security issue or improvement',
+    added: 'Describe the new feature or addition', changed: 'Describe the change or improvement',
+    deprecated: 'Describe what is being deprecated', removed: 'Describe what was removed',
+    fixed: 'Describe the bug that was fixed', security: 'Describe the security issue or improvement',
   };
-
   const { message } = await inquirer.prompt([{
     type: 'input', name: 'message',
     message: `${prompts[type]}:`,
-    validate: (input) => input.trim().length > 0 || 'Message cannot be empty.',
+    validate: (v) => v.trim().length > 0 || 'Message cannot be empty.',
   }]);
   return message.trim();
 }
-
-// ─── Optional rephrase ────────────────────────────────────────────────────────
 
 export async function askRephraseChoice() {
   const { choice } = await inquirer.prompt([{
     type: 'list', name: 'choice',
     message: 'What would you like to do with this message?',
     choices: [
-      { name: '✍️   Keep as-is', value: 'keep' },
-      { name: '✨  Rephrase with LLM', value: 'rephrase' },
+      { name: '✍️   Keep as-is',         value: 'keep' },
+      { name: '✨  Rephrase with LLM',   value: 'rephrase' },
     ],
   }]);
   return choice;
 }
 
-// ─── LLM output review (per-entry) ───────────────────────────────────────────
+// ─── Public inclusion decision ────────────────────────────────────────────────
 
-export async function askRephrasedReview(models, currentModel) {
+export async function askPublicInclusion(suggestion) {
+  // suggestion: { recommendation, reason, publicRephrased }
+  const isInclude = suggestion.recommendation === 'include';
+
+  console.log('');
+  console.log(chalk.bold('  Release Notes (public):'));
+  console.log(`  LLM suggests: ${isInclude ? chalk.green('include') : chalk.yellow('exclude')}  ${chalk.gray('— ' + suggestion.reason)}`);
+  if (suggestion.publicRephrased) {
+    console.log(`  Public text:  ${chalk.white(suggestion.publicRephrased)}`);
+  }
+  console.log('');
+
+  const { choice } = await inquirer.prompt([{
+    type: 'list', name: 'choice',
+    message: 'Include in public Release Notes?',
+    choices: [
+      { name: '✅  Yes, use suggested public text',        value: 'include-suggested' },
+      { name: '✏️   Yes, but let me rephrase it',           value: 'include-rephrase' },
+      { name: '🚫  No, dev changelog only',                value: 'exclude' },
+    ],
+    default: isInclude ? 'include-suggested' : 'exclude',
+  }]);
+
+  return choice;
+  // 'include-suggested' | 'include-rephrase' | 'exclude'
+}
+
+// ─── LLM review prompts ───────────────────────────────────────────────────────
+
+async function askLLMReview(message, providers, currentProvider) {
   const choices = [
-    { name: '✔  Keep it', value: 'keep' },
-    { name: '↺  Retry with same model', value: 'retry' },
+    { name: `✔  ${message}`,              value: 'keep' },
+    { name: '↺  Retry with same provider', value: 'retry' },
   ];
-  if (models.length > 1) choices.push({ name: '⇄  Retry with a different model', value: 'switch' });
+  if (providers.length > 1) choices.push({ name: '⇄  Retry with different provider', value: 'switch' });
   choices.push(BACK);
 
   const { decision } = await inquirer.prompt([{
@@ -201,45 +241,24 @@ export async function askRephrasedReview(models, currentModel) {
   }]);
 
   if (decision === 'switch') {
-    const otherModels = models.filter((m) => m !== currentModel);
-    const { model } = await inquirer.prompt([{
-      type: 'list', name: 'model',
-      message: 'Switch to which model?',
-      choices: otherModels,
+    const others = providers.filter((p) => providerLabel(p) !== providerLabel(currentProvider));
+    const { idx } = await inquirer.prompt([{
+      type: 'list', name: 'idx',
+      message: 'Switch to which provider?',
+      choices: others.map((p, i) => ({ name: providerLabel(p), value: i })),
     }]);
-    return { decision: 'retry', newModel: model };
+    return { decision: 'retry', newProvider: others[idx] };
   }
 
-  return { decision, newModel: currentModel };
+  return { decision, newProvider: currentProvider };
 }
 
-// ─── LLM output review (commit + tag) ────────────────────────────────────────
+export async function askRephrasedReview(providers, currentProvider) {
+  return askLLMReview('Keep it', providers, currentProvider);
+}
 
-export async function askCommitTagReview(models, currentModel) {
-  const choices = [
-    { name: '✔  Keep them', value: 'keep' },
-    { name: '↺  Retry with same model', value: 'retry' },
-  ];
-  if (models.length > 1) choices.push({ name: '⇄  Retry with a different model', value: 'switch' });
-  choices.push(BACK);
-
-  const { decision } = await inquirer.prompt([{
-    type: 'list', name: 'decision',
-    message: 'How do these look?',
-    choices,
-  }]);
-
-  if (decision === 'switch') {
-    const otherModels = models.filter((m) => m !== currentModel);
-    const { model } = await inquirer.prompt([{
-      type: 'list', name: 'model',
-      message: 'Switch to which model?',
-      choices: otherModels,
-    }]);
-    return { decision: 'retry', newModel: model };
-  }
-
-  return { decision, newModel: currentModel };
+export async function askCommitTagReview(providers, currentProvider) {
+  return askLLMReview('Keep them', providers, currentProvider);
 }
 
 // ─── Version bump ─────────────────────────────────────────────────────────────
@@ -249,27 +268,25 @@ export async function askPreRelease() {
     type: 'list', name: 'choice',
     message: 'Release type:',
     choices: [
-      { name: '🏁  Stable',                        value: null },
-      { name: '🔴  Alpha',                          value: 'alpha' },
-      { name: '🟡  Beta',                           value: 'beta' },
-      { name: '🟢  Release Candidate (rc)',          value: 'rc' },
-      { name: '⚙️   Custom pre-release tag',         value: '__custom__' },
+      { name: '🏁  Stable',                 value: null },
+      { name: '🔴  Alpha',                  value: 'alpha' },
+      { name: '🟡  Beta',                   value: 'beta' },
+      { name: '🟢  Release Candidate (rc)', value: 'rc' },
+      { name: '⚙️   Custom tag',             value: '__custom__' },
       BACK,
     ],
     default: null,
   }]);
 
   if (choice === '__back') return '__back';
-
   if (choice === '__custom__') {
     const { custom } = await inquirer.prompt([{
       type: 'input', name: 'custom',
-      message: 'Pre-release tag (e.g. "next", "canary"):',
-      validate: (v) => /^[a-z0-9-]+$/.test(v.trim()) || 'Use lowercase letters, numbers, and hyphens only.',
+      message: 'Pre-release tag:',
+      validate: (v) => /^[a-z0-9-]+$/.test(v.trim()) || 'Lowercase letters, numbers, hyphens only.',
     }]);
     return custom.trim();
   }
-
   return choice;
 }
 
@@ -282,12 +299,12 @@ export async function confirmVersionBump(currentVersion, nextVersion, baseType, 
     type: 'list', name: 'confirmed',
     message: `Bump version: ${currentVersion} → ${nextVersion}  [${label}]`,
     choices: [
-      { name: '✔  Yes, proceed',         value: 'yes' },
-      { name: '✏️   Override bump level',  value: 'override' },
+      { name: '✔  Yes, proceed',        value: 'yes' },
+      { name: '✏️   Override bump level', value: 'override' },
       BACK,
     ],
   }]);
-  return confirmed; // 'yes' | 'override' | '__back'
+  return confirmed;
 }
 
 export async function askBumpLevel() {
@@ -295,21 +312,21 @@ export async function askBumpLevel() {
     type: 'list', name: 'level',
     message: 'Choose bump level:',
     choices: [
-      { name: '🔴  major  — breaking changes',           value: 'major' },
-      { name: '🟡  minor  — new features, non-breaking', value: 'minor' },
-      { name: '🟢  patch  — bug fixes, small changes',   value: 'patch' },
+      { name: '🔴  major', value: 'major' },
+      { name: '🟡  minor', value: 'minor' },
+      { name: '🟢  patch', value: 'patch' },
       BACK,
     ],
   }]);
-  return level; // 'major' | 'minor' | 'patch' | '__back'
+  return level;
 }
 
-// ─── Ollama fallback ──────────────────────────────────────────────────────────
+// ─── Ollama-down fallback ─────────────────────────────────────────────────────
 
-export async function askOllamaFallback() {
+export async function askProviderFallback() {
   const { proceed } = await inquirer.prompt([{
     type: 'confirm', name: 'proceed',
-    message: 'Proceed with your raw messages instead (no LLM polish)?',
+    message: 'Proceed with raw messages (no LLM polish)?',
     default: false,
   }]);
   return proceed;

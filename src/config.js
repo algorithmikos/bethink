@@ -2,27 +2,43 @@ import { readFile, writeFile } from 'fs/promises';
 import { homedir } from 'os';
 import { join } from 'path';
 
-const CONFIG_PATH = join(homedir(), '.bethink.json');
+export const CONFIG_PATH = join(homedir(), '.bethink.json');
 
 const DEFAULTS = {
-  models: ['qwen2.5:14b', 'kamekichi128/qwen3-4b-instruct-2507', 'llama3.1:8b', 'dolphin-llama3'],
+  providers: [
+    { type: 'ollama', model: 'qwen2.5:14b' },
+  ],
+  packages: [],
 };
+
+// ─── Migration from old flat schema ──────────────────────────────────────────
+// Old shape: { models: [...], ... }
+// New shape: { providers: [...], packages: [...] }
+
+function migrate(raw) {
+  const out = { ...DEFAULTS };
+
+  // Migrate old models array → ollama providers
+  if (raw.models && !raw.providers) {
+    out.providers = raw.models.map((m) => ({ type: 'ollama', model: m }));
+  } else if (raw.providers) {
+    out.providers = raw.providers;
+  }
+
+  // Migrate old model string
+  if (raw.model && !raw.providers && !raw.models) {
+    out.providers = [{ type: 'ollama', model: raw.model }];
+  }
+
+  out.packages = raw.packages ?? [];
+
+  return out;
+}
 
 export async function loadConfig() {
   try {
-    const raw = await readFile(CONFIG_PATH, 'utf-8');
-    const parsed = JSON.parse(raw);
-
-    // Normalise: support legacy single `model` string
-    if (!parsed.models) {
-      parsed.models = parsed.model
-        ? [parsed.model, ...DEFAULTS.models].filter(
-            (m, i, arr) => arr.indexOf(m) === i
-          )
-        : [...DEFAULTS.models];
-    }
-
-    return { ...DEFAULTS, ...parsed };
+    const raw = JSON.parse(await readFile(CONFIG_PATH, 'utf-8'));
+    return migrate(raw);
   } catch {
     return { ...DEFAULTS };
   }
@@ -32,4 +48,16 @@ export async function saveConfig(config) {
   await writeFile(CONFIG_PATH, JSON.stringify(config, null, 2), 'utf-8');
 }
 
-export { CONFIG_PATH };
+// ─── Provider helpers ─────────────────────────────────────────────────────────
+
+export function providerLabel(provider) {
+  if (provider.type === 'ollama') return `ollama:${provider.model}`;
+  if (provider.type === 'gemini') return `gemini:${provider.model}`;
+  return `${provider.type}:${provider.model}`;
+}
+
+// ─── Package helpers ──────────────────────────────────────────────────────────
+
+export function defaultPackages(packages) {
+  return packages.filter((p) => p.default).map((p) => p.name);
+}
