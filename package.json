@@ -1,7 +1,7 @@
 {
   "name": "bethink",
-  "version": "3.0.0",
-  "description": "Interactive CLI for versioning, changelog, commit, and tag automation with LLM polish",
+  "version": "4.2.0",
+  "description": "Language-agnostic CLI for versioning, changelog, commit, and tag automation with LLM polish",
   "type": "module",
   "bin": {
     "bethink": "./bin/cli.js"
@@ -12,7 +12,9 @@
   "dependencies": {
     "chalk": "^5.3.0",
     "inquirer": "^9.2.0",
-    "semver": "^7.6.0"
+    "semver": "^7.6.0",
+    "clipboardy": "^4.0.0",
+    "toml": "^3.0.0"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -22,7 +24,8 @@
     "versioning",
     "changelog",
     "git",
-    "ollama"
+    "llm",
+    "semver"
   ],
   "license": "MIT"
 }

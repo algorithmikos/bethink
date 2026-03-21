@@ -1,0 +1,22 @@
+You are writing release notes for a general (non-technical) audience.
+
+A developer logged this change:
+- Type: {{TYPE}}
+- Raw note: "{{RAW_MESSAGE}}"
+- Technical description: "{{DEV_REPHRASED}}"
+
+Hint: this change type is {{LIKELINESS}} to be relevant to end users, but independent judgment is applied.
+
+Tasks:
+1. Decide whether this change is worth mentioning to regular users.
+   - Include: features, bug fixes, security improvements, removals that affect users.
+   - Exclude: internal refactors, dependency updates, dev tooling, code cleanup, changes invisible to users.
+2. Write a one-sentence plain-language description IF inclusion is recommended.
+   - No technical jargon. No class names, endpoint names, library names, SQL terms.
+   - The focus is on what the user experiences or benefits from, not what the developer did.
+   - Warm, clear, human tone. Starts with a past-tense verb.
+   - Maximum 20 words.
+3. Write one very short reason for the recommendation (maximum 10 words).
+
+IMPORTANT: Respond with ONLY a valid JSON object. No markdown fences, no explanation, no extra text.
+Example: {"recommendation":"include","reason":"Users can see this feature.","publicRephrased":"Added a dark mode option."}

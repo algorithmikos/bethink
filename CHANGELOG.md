@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.0] - 2026-03-21
+
+### Changed
+- Refactored the release tool into a language-agnostic utility that supports multiple manifest formats and provides a flexible, modular workflow for versioning and tagging.
+
 ## [3.0.0] - 2026-03-16
 
 ### Added

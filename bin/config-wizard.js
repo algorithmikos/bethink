@@ -1,282 +1,205 @@
+/**
+ * config-wizard.js
+ *
+ * Interactive setup wizard for ~/.bethink.json.
+ * Configures LLM providers. No package or path configuration is collected —
+ * the tool operates on the repository root where it is invoked.
+ */
+
 import inquirer from 'inquirer';
-import chalk from 'chalk';
-import { loadConfig, saveConfig, CONFIG_PATH, providerLabel } from '../src/config.js';
+import chalk    from 'chalk';
+import { loadConfig, saveConfig, providerLabel, CONFIG_FILE_PATH } from '../src/core/config-manager.js';
+import { checkProviderHealth }                                      from '../src/llm/llm-client.js';
+import { startSpinner, printSuccess, printWarning, printInfo }      from '../src/ui/ui-renderer.js';
 
-// ─── Main wizard ──────────────────────────────────────────────────────────────
+// ─── Provider Type Definitions ────────────────────────────────────────────────
 
+const PROVIDER_TYPES = [
+  { name: 'Ollama  (local inference)',         value: 'ollama'  },
+  { name: 'Gemini  (Google Cloud — API key required)', value: 'gemini'  },
+];
+
+const OLLAMA_PRESETS = [
+  { name: 'qwen2.5:14b  (recommended)',   value: 'qwen2.5:14b'   },
+  { name: 'llama3.1:8b',                  value: 'llama3.1:8b'   },
+  { name: 'mistral:7b',                   value: 'mistral:7b'    },
+  { name: 'gemma3:12b',                   value: 'gemma3:12b'    },
+  { name: 'Enter a custom model name',    value: '__custom__'    },
+];
+
+const GEMINI_PRESETS = [
+  { name: 'gemini-1.5-flash  (fast, free tier)',  value: 'gemini-1.5-flash'  },
+  { name: 'gemini-1.5-pro    (higher quality)',   value: 'gemini-1.5-pro'    },
+  { name: 'Enter a custom model name',            value: '__custom__'        },
+];
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/**
+ * Prompts the user to configure a single LLM provider entry.
+ * Health is checked immediately after configuration.
+ *
+ * @returns {Promise<object>} - A configured provider object.
+ */
+async function collectProvider() {
+  const { type } = await inquirer.prompt([{
+    type:    'list',
+    name:    'type',
+    message: 'Provider type:',
+    choices: PROVIDER_TYPES,
+  }]);
+
+  if (type === 'ollama') {
+    const { modelChoice } = await inquirer.prompt([{
+      type:    'list',
+      name:    'modelChoice',
+      message: 'Ollama model:',
+      choices: OLLAMA_PRESETS,
+    }]);
+
+    let model = modelChoice;
+    if (modelChoice === '__custom__') {
+      const { custom } = await inquirer.prompt([{
+        type:     'input',
+        name:     'custom',
+        message:  'Model name (e.g. phi3:mini):',
+        validate: (v) => v.trim().length > 0 || 'Model name cannot be empty.',
+      }]);
+      model = custom.trim();
+    }
+
+    const provider = { type: 'ollama', model };
+    const spinner  = startSpinner(`Checking ${providerLabel(provider)}…`);
+    const healthy  = await checkProviderHealth(provider);
+    spinner.stop(healthy);
+    if (!healthy) printWarning('Ollama is not reachable — make sure it is running before using bethink.');
+    return provider;
+  }
+
+  // Gemini
+  const { apiKey } = await inquirer.prompt([{
+    type:     'input',
+    name:     'apiKey',
+    message:  'Gemini API key:',
+    validate: (v) => v.trim().length > 0 || 'API key cannot be empty.',
+  }]);
+
+  const { modelChoice } = await inquirer.prompt([{
+    type:    'list',
+    name:    'modelChoice',
+    message: 'Gemini model:',
+    choices: GEMINI_PRESETS,
+  }]);
+
+  let model = modelChoice;
+  if (modelChoice === '__custom__') {
+    const { custom } = await inquirer.prompt([{
+      type:     'input',
+      name:     'custom',
+      message:  'Model name:',
+      validate: (v) => v.trim().length > 0 || 'Model name cannot be empty.',
+    }]);
+    model = custom.trim();
+  }
+
+  const provider = { type: 'gemini', model, apiKey: apiKey.trim() };
+  const spinner  = startSpinner(`Checking ${providerLabel(provider)}…`);
+  const healthy  = await checkProviderHealth(provider);
+  spinner.stop(healthy);
+  if (!healthy) printWarning('Gemini API key may be invalid — verify it and re-run --config.');
+  return provider;
+}
+
+// ─── Public API ───────────────────────────────────────────────────────────────
+
+/**
+ * Runs the interactive configuration wizard.
+ * The wizard reads the existing config, allows providers to be added or
+ * removed, then writes the result back to disk.
+ */
 export async function runConfigWizard() {
   console.log('');
-  console.log(chalk.bold.cyan('  bethink config wizard'));
+  console.log(chalk.bold.cyan('  bethink — configuration'));
   console.log(chalk.gray('  ─────────────────────────────────'));
-  console.log(chalk.gray(`  Config file: ${CONFIG_PATH}`));
+  console.log('');
+  printInfo(`Config file: ${CONFIG_FILE_PATH}`);
   console.log('');
 
   const config = await loadConfig();
 
-  while (true) {
+  // ── Display existing providers ───────────────────────────────────────────
+  if (config.providers.length > 0) {
+    console.log(chalk.bold('  Current providers:'));
+    config.providers.forEach((p, i) => {
+      console.log(`  ${chalk.gray(`${i + 1}.`)} ${providerLabel(p)}`);
+    });
+    console.log('');
+  }
+
+  // ── Provider management loop ─────────────────────────────────────────────
+  let managing = true;
+  while (managing) {
+    const choices = [
+      { name: '➕  Add a provider',             value: 'add'    },
+    ];
+
+    if (config.providers.length > 0) {
+      choices.push({ name: '🗑   Remove a provider',          value: 'remove' });
+      choices.push({ name: '⬆️   Set default (move to top)',   value: 'reorder' });
+    }
+
+    choices.push({ name: '✔  Done', value: 'done' });
+
     const { action } = await inquirer.prompt([{
-      type: 'list', name: 'action',
-      message: 'What would you like to configure?',
-      choices: [
-        { name: `🤖  Manage providers  (${config.providers.length} configured)`, value: 'providers' },
-        { name: `📦  Manage packages   (${config.packages.length} configured)`,  value: 'packages' },
-        { name: '💾  Save and exit',                                               value: 'save' },
-        { name: '✖  Exit without saving',                                         value: 'exit' },
-      ],
+      type:    'list',
+      name:    'action',
+      message: 'Provider configuration:',
+      choices,
     }]);
 
-    if (action === 'save') {
-      await saveConfig(config);
-      console.log(chalk.green(`\n  ✔  Config saved to ${CONFIG_PATH}\n`));
+    if (action === 'done') {
+      managing = false;
       break;
     }
-    if (action === 'exit') { console.log(''); break; }
-    if (action === 'providers') await manageProviders(config);
-    if (action === 'packages')  await managePackages(config);
-  }
-}
 
-// ─── Providers ────────────────────────────────────────────────────────────────
-
-async function manageProviders(config) {
-  while (true) {
-    console.log('');
-    console.log(chalk.bold('  Providers (first = default):'));
-    if (config.providers.length === 0) {
-      console.log(chalk.gray('  (none)'));
-    } else {
-      config.providers.forEach((p, i) => {
-        const tag = i === 0 ? chalk.cyan(' ← default') : '';
-        console.log(`  ${i + 1}. ${providerLabel(p)}${tag}`);
-      });
+    if (action === 'add') {
+      const provider = await collectProvider();
+      config.providers.push(provider);
+      printSuccess(`Added ${providerLabel(provider)}.`);
+      console.log('');
     }
-    console.log('');
 
-    const { action } = await inquirer.prompt([{
-      type: 'list', name: 'action',
-      message: 'Provider actions:',
-      choices: [
-        { name: '➕  Add provider',          value: 'add' },
-        { name: '✏️   Edit provider',         value: 'edit' },
-        { name: '🗑   Remove provider',       value: 'remove' },
-        { name: '⬆️   Move up (change order)', value: 'move' },
-        { name: '◀  Back',                   value: '__back' },
-      ],
-    }]);
-
-    if (action === '__back') break;
-    if (action === 'add')    await addProvider(config);
-    if (action === 'edit')   await editProvider(config);
-    if (action === 'remove') await removeProvider(config);
-    if (action === 'move')   await moveProvider(config);
-  }
-}
-
-async function addProvider(config) {
-  const { type } = await inquirer.prompt([{
-    type: 'list', name: 'type',
-    message: 'Provider type:',
-    choices: [
-      { name: '🖥  Ollama (local)',      value: 'ollama' },
-      { name: '🌐  Gemini (Google API)', value: 'gemini' },
-    ],
-  }]);
-
-  const { model } = await inquirer.prompt([{
-    type: 'input', name: 'model',
-    message: type === 'ollama' ? 'Model name (e.g. qwen2.5:14b):' : 'Model name (e.g. gemini-1.5-flash):',
-    validate: (v) => v.trim().length > 0 || 'Model name cannot be empty.',
-  }]);
-
-  const provider = { type, model: model.trim() };
-
-  if (type === 'gemini') {
-    const { apiKey } = await inquirer.prompt([{
-      type: 'password', name: 'apiKey',
-      message: 'Gemini API key:',
-      validate: (v) => v.trim().length > 0 || 'API key cannot be empty.',
-    }]);
-    provider.apiKey = apiKey.trim();
-  }
-
-  config.providers.push(provider);
-  console.log(chalk.green(`  ✔  Added ${providerLabel(provider)}`));
-}
-
-async function editProvider(config) {
-  if (config.providers.length === 0) { console.log(chalk.yellow('  No providers to edit.')); return; }
-
-  const { idx } = await inquirer.prompt([{
-    type: 'list', name: 'idx',
-    message: 'Which provider to edit?',
-    choices: config.providers.map((p, i) => ({ name: providerLabel(p), value: i })),
-  }]);
-
-  const p = config.providers[idx];
-
-  const { model } = await inquirer.prompt([{
-    type: 'input', name: 'model',
-    message: 'Model name:',
-    default: p.model,
-    validate: (v) => v.trim().length > 0 || 'Model name cannot be empty.',
-  }]);
-  p.model = model.trim();
-
-  if (p.type === 'gemini') {
-    const { updateKey } = await inquirer.prompt([{
-      type: 'confirm', name: 'updateKey',
-      message: 'Update API key?',
-      default: false,
-    }]);
-    if (updateKey) {
-      const { apiKey } = await inquirer.prompt([{
-        type: 'password', name: 'apiKey',
-        message: 'New Gemini API key:',
-        validate: (v) => v.trim().length > 0 || 'API key cannot be empty.',
+    if (action === 'remove') {
+      const { idx } = await inquirer.prompt([{
+        type:    'list',
+        name:    'idx',
+        message: 'Remove which provider?',
+        choices: config.providers.map((p, i) => ({ name: providerLabel(p), value: i })),
       }]);
-      p.apiKey = apiKey.trim();
+      const removed = config.providers.splice(idx, 1)[0];
+      printSuccess(`Removed ${providerLabel(removed)}.`);
+      console.log('');
+    }
+
+    if (action === 'reorder') {
+      const { idx } = await inquirer.prompt([{
+        type:    'list',
+        name:    'idx',
+        message: 'Which provider should be the default (first)?',
+        choices: config.providers.map((p, i) => ({ name: providerLabel(p), value: i })),
+      }]);
+      const [chosen] = config.providers.splice(idx, 1);
+      config.providers.unshift(chosen);
+      printSuccess(`${providerLabel(chosen)} is now the default provider.`);
+      console.log('');
     }
   }
 
-  console.log(chalk.green(`  ✔  Updated to ${providerLabel(p)}`));
-}
-
-async function removeProvider(config) {
-  if (config.providers.length === 0) { console.log(chalk.yellow('  No providers to remove.')); return; }
-
-  const { idx } = await inquirer.prompt([{
-    type: 'list', name: 'idx',
-    message: 'Which provider to remove?',
-    choices: config.providers.map((p, i) => ({ name: providerLabel(p), value: i })),
-  }]);
-
-  const [removed] = config.providers.splice(idx, 1);
-  console.log(chalk.green(`  ✔  Removed ${providerLabel(removed)}`));
-}
-
-async function moveProvider(config) {
-  if (config.providers.length < 2) { console.log(chalk.yellow('  Need at least 2 providers to reorder.')); return; }
-
-  const { idx } = await inquirer.prompt([{
-    type: 'list', name: 'idx',
-    message: 'Move which provider up?',
-    choices: config.providers.map((p, i) => ({ name: providerLabel(p), value: i })).filter((_, i) => i > 0),
-  }]);
-
-  const [p] = config.providers.splice(idx, 1);
-  config.providers.splice(idx - 1, 0, p);
-  console.log(chalk.green(`  ✔  ${providerLabel(p)} is now at position ${idx}`));
-}
-
-// ─── Packages ─────────────────────────────────────────────────────────────────
-
-async function managePackages(config) {
-  while (true) {
-    console.log('');
-    console.log(chalk.bold('  Packages:'));
-    if (config.packages.length === 0) {
-      console.log(chalk.gray('  (none — bethink will look for package.json in the repo root)'));
-    } else {
-      config.packages.forEach((p, i) => {
-        const tag = p.default ? chalk.cyan(' ← default') : '';
-        console.log(`  ${i + 1}. ${chalk.white(p.name)}  ${chalk.gray(p.path)}${tag}`);
-      });
-    }
-    console.log('');
-
-    const { action } = await inquirer.prompt([{
-      type: 'list', name: 'action',
-      message: 'Package actions:',
-      choices: [
-        { name: '➕  Add package',             value: 'add' },
-        { name: '✏️   Edit package',            value: 'edit' },
-        { name: '🗑   Remove package',          value: 'remove' },
-        { name: '⭐  Set default selection',    value: 'defaults' },
-        { name: '◀  Back',                     value: '__back' },
-      ],
-    }]);
-
-    if (action === '__back') break;
-    if (action === 'add')      await addPackage(config);
-    if (action === 'edit')     await editPackage(config);
-    if (action === 'remove')   await removePackage(config);
-    if (action === 'defaults') await setPackageDefaults(config);
+  if (config.providers.length === 0) {
+    printWarning('No providers configured. bethink will prompt for one at startup.');
   }
-}
 
-async function addPackage(config) {
-  const { name } = await inquirer.prompt([{
-    type: 'input', name: 'name',
-    message: 'Package display name (e.g. frontend):',
-    validate: (v) => v.trim().length > 0 || 'Name cannot be empty.',
-  }]);
-
-  const { path } = await inquirer.prompt([{
-    type: 'input', name: 'path',
-    message: 'Relative path from repo root (e.g. frontend):',
-    default: name.trim(),
-    validate: (v) => v.trim().length > 0 || 'Path cannot be empty.',
-  }]);
-
-  const { isDefault } = await inquirer.prompt([{
-    type: 'confirm', name: 'isDefault',
-    message: 'Include in default selection?',
-    default: false,
-  }]);
-
-  config.packages.push({ name: name.trim(), path: path.trim(), default: isDefault });
-  console.log(chalk.green(`  ✔  Added package ${name.trim()} at ${path.trim()}`));
-}
-
-async function editPackage(config) {
-  if (config.packages.length === 0) { console.log(chalk.yellow('  No packages to edit.')); return; }
-
-  const { idx } = await inquirer.prompt([{
-    type: 'list', name: 'idx',
-    message: 'Which package to edit?',
-    choices: config.packages.map((p, i) => ({ name: `${p.name} (${p.path})`, value: i })),
-  }]);
-
-  const p = config.packages[idx];
-
-  const { name } = await inquirer.prompt([{
-    type: 'input', name: 'name', message: 'Display name:', default: p.name,
-    validate: (v) => v.trim().length > 0 || 'Name cannot be empty.',
-  }]);
-  const { path } = await inquirer.prompt([{
-    type: 'input', name: 'path', message: 'Relative path:', default: p.path,
-    validate: (v) => v.trim().length > 0 || 'Path cannot be empty.',
-  }]);
-
-  p.name = name.trim();
-  p.path = path.trim();
-  console.log(chalk.green(`  ✔  Updated to ${p.name} at ${p.path}`));
-}
-
-async function removePackage(config) {
-  if (config.packages.length === 0) { console.log(chalk.yellow('  No packages to remove.')); return; }
-
-  const { idx } = await inquirer.prompt([{
-    type: 'list', name: 'idx',
-    message: 'Which package to remove?',
-    choices: config.packages.map((p, i) => ({ name: `${p.name} (${p.path})`, value: i })),
-  }]);
-
-  const [removed] = config.packages.splice(idx, 1);
-  console.log(chalk.green(`  ✔  Removed ${removed.name}`));
-}
-
-async function setPackageDefaults(config) {
-  if (config.packages.length === 0) { console.log(chalk.yellow('  No packages configured.')); return; }
-
-  const { selected } = await inquirer.prompt([{
-    type: 'checkbox', name: 'selected',
-    message: 'Which packages should be pre-selected by default?',
-    choices: config.packages.map((p) => ({
-      name: p.name, value: p.name, checked: p.default,
-    })),
-  }]);
-
-  config.packages.forEach((p) => { p.default = selected.includes(p.name); });
-  console.log(chalk.green(`  ✔  Default selection updated: ${selected.join(', ') || '(none)'}`));
+  await saveConfig(config);
+  printSuccess(`Configuration saved to ${CONFIG_FILE_PATH}`);
+  console.log('');
 }

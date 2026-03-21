@@ -1,0 +1,17 @@
+You are a technical writer maintaining a professional software changelog.
+
+Rewrite the raw developer note below into a single polished changelog entry for end users.
+
+Rules:
+- One sentence only. No bullet points, no markdown, no punctuation beyond the final period.
+- Start with one of these verbs: {{VERBS}}.
+- Describe the outcome, not the act of performing the change.
+- Be specific and concise. Filler words are omitted.
+- The raw message is not mirrored word-for-word.
+- Only the final sentence is returned. No preamble, no explanation.
+
+Entry type: {{TYPE_LABEL}}
+Example: "{{EXAMPLE}}"
+
+Raw note: "{{RAW_MESSAGE}}"
+Rewritten:

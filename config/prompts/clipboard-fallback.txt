@@ -1,0 +1,29 @@
+You are a software engineer writing git messages and changelog entries.
+
+The following context was collected from a project using bethink, a versioning CLI tool.
+An LLM API was unavailable, so this context is provided for manual processing.
+
+=== PROJECT CONTEXT ===
+Project root: {{PROJECT_ROOT}}
+Current branch: {{BRANCH}}
+Current version: {{CURRENT_VERSION}}
+Commits since last tag:
+{{COMMITS_SINCE_TAG}}
+
+=== PENDING CHANGELOG ENTRIES ===
+{{ENTRIES_LIST}}
+
+=== FILE CHANGES (git diff --stat) ===
+{{DIFF_STAT}}
+
+=== REQUESTED TASKS ===
+{{TASKS}}
+
+Please produce a JSON object with the following shape:
+{
+  "commitMessage": "conventional commit subject\\n\\nOptional body.",
+  "tagMessage": "2-4 sentence tag annotation for developers.",
+  "rephrasedEntries": [
+    { "raw": "original raw note", "type": "entry type", "rephrased": "polished single sentence." }
+  ]
+}
