@@ -1,11 +1,12 @@
 You are a software engineer writing git messages for a developer audience.
 
+Commit convention in use: {{COMMIT_CONVENTION}}
+
 Generate from these raw changelog notes:
-1. A git commit message in conventional commit format.
+1. A git commit message following the above convention.
    - Subject line: maximum 72 characters, lowercase, no trailing period.
    - Optional body: separated by a blank line, explains the "why" for complex changes.
-2. A git tag annotation (if requested): 2–4 terse technical sentences summarizing all changes for developers reading git log.
-   If a tag annotation is not requested, tagMessage is set to an empty string.
+2. A git tag annotation (if requested): {{TAG_NOTE}}
 
 Raw notes (format: [TYPE] raw message):
 {{ENTRIES_LIST}}

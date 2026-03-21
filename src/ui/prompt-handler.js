@@ -3,7 +3,12 @@
  *
  * All inquirer-based interactive prompts for the bethink workflow.
  * Each exported function corresponds to a single, named interaction point.
- * No business logic resides here. Display output is delegated to display-renderer.js.
+ * No business logic resides here.
+ *
+ * Note: chalk is imported directly here because prompt messages are inherently
+ * presentational — colour is part of the prompt text itself, not a side-effect
+ * output. Pure output helpers (printInfo, printSuccess, etc.) remain in
+ * display-renderer.js.
  *
  * Size note: This file exceeds 300 lines by design. The 16 prompt functions are
  * each ~20 lines with no shared state or inter-dependencies. Splitting them across
@@ -25,19 +30,20 @@ const BACK = { name: '◀  Go back', value: '__back' };
 
 /**
  * Prompts the user to toggle which atomic actions to perform.
- * At least one action must be selected.
+ * Pre-selects the actions from the global defaultActions config.
  *
+ * @param {string[]} defaultActions - From config (e.g. ['bump','commit','tag']).
  * @returns {Promise<{ bump: boolean, commit: boolean, tag: boolean }>}
  */
-export async function askActionSelection() {
+export async function askActionSelection(defaultActions = ['bump', 'commit', 'tag']) {
   const { actions } = await inquirer.prompt([{
     type:    'checkbox',
     name:    'actions',
     message: 'Select actions to perform (space to toggle, enter to confirm):',
     choices: [
-      { name: '📦  Bump    — increment version in manifest',                 value: 'bump'   },
-      { name: '💬  Commit  — stage and commit with LLM-enhanced message',    value: 'commit' },
-      { name: '🏷   Tag     — create an annotated Git tag',                  value: 'tag'    },
+      { name: '📦  Bump    — increment version in manifest',                 value: 'bump',   checked: defaultActions.includes('bump')   },
+      { name: '💬  Commit  — stage and commit with LLM-enhanced message',    value: 'commit', checked: defaultActions.includes('commit') },
+      { name: '🏷   Tag     — create an annotated Git tag',                  value: 'tag',    checked: defaultActions.includes('tag')    },
     ],
     validate: (v) => v.length > 0 || 'Select at least one action.',
   }]);
@@ -58,6 +64,13 @@ export async function askActionSelection() {
  * @returns {Promise<object>}
  */
 export async function askProvider(providers) {
+  if (providers.length === 0) {
+    // No providers configured — the user must add one before continuing.
+    // This is surfaced here rather than crashing deeper in the stack.
+    throw new Error(
+      'No LLM providers configured. Run "bethink --config" to add one.',
+    );
+  }
   if (providers.length === 1) return providers[0];
   const { idx } = await inquirer.prompt([{
     type:    'list',
@@ -182,8 +195,9 @@ export async function askEntryAction(hasEntries) {
   }));
   if (hasEntries) {
     choices.push(
-      { name: '💾  Save and exit (continue later)', value: 'save'    },
-      { name: '🚀  Proceed with collected entries',  value: 'proceed' },
+      { name: '📋  Review / edit / delete entries',   value: 'review'  },
+      { name: '💾  Save and exit (continue later)',   value: 'save'    },
+      { name: '🚀  Proceed with collected entries',   value: 'proceed' },
     );
   }
   choices.push(BACK);
@@ -195,6 +209,25 @@ export async function askEntryAction(hasEntries) {
     choices,
   }]);
   return action;
+}
+
+/**
+ * Prompts the user to save or discard accumulated entries when navigating
+ * back from the entry collection loop.
+ *
+ * @returns {Promise<'save'|'discard'>}
+ */
+export async function askSaveBeforeBack() {
+  const { choice } = await inquirer.prompt([{
+    type:    'list',
+    name:    'choice',
+    message: 'You have unsaved entries. What would you like to do?',
+    choices: [
+      { name: '💾  Save and exit (resume later)',     value: 'save'    },
+      { name: '🗑   Discard entries and go back',     value: 'discard' },
+    ],
+  }]);
+  return choice;
 }
 
 /**
@@ -308,37 +341,150 @@ export async function askEditMessage(currentText) {
   return edited.trim();
 }
 
+/**
+ * Presents the collected entries for review. The user may edit the rephrased
+ * text of any entry or delete entries before proceeding.
+ *
+ * @param {object[]} entries
+ * @returns {Promise<object[]>} - The (possibly modified) entries array.
+ */
+export async function reviewEntries(entries) {
+  if (entries.length === 0) return entries;
+
+  let reviewing = true;
+  while (reviewing) {
+    console.log('');
+    console.log(chalk.bold('  Collected entries:'));
+    entries.forEach((e, i) => {
+      console.log(`  ${chalk.gray(`${i + 1}.`)} ${chalk.dim(`[${e.type}]`)} ${e.rephrased ?? e.raw}`);
+    });
+    console.log('');
+
+    const { action } = await inquirer.prompt([{
+      type:    'list',
+      name:    'action',
+      message: 'What would you like to do?',
+      choices: [
+        { name: '✏️   Edit an entry',    value: 'edit'   },
+        { name: '🗑   Delete an entry',  value: 'delete' },
+        { name: '✔  Done reviewing',    value: 'done'   },
+      ],
+    }]);
+
+    if (action === 'done') {
+      reviewing = false;
+      break;
+    }
+
+    const { idx } = await inquirer.prompt([{
+      type:    'list',
+      name:    'idx',
+      message: action === 'edit' ? 'Which entry would you like to edit?' : 'Which entry would you like to delete?',
+      choices: entries.map((e, i) => ({
+        name:  `${chalk.gray(`${i + 1}.`)} ${chalk.dim(`[${e.type}]`)} ${e.rephrased ?? e.raw}`,
+        value: i,
+      })),
+    }]);
+
+    if (action === 'delete') {
+      entries = entries.filter((_, i) => i !== idx);
+      if (entries.length === 0) {
+        reviewing = false;
+      }
+    }
+
+    if (action === 'edit') {
+      const entry  = entries[idx];
+      const { field } = await inquirer.prompt([{
+        type:    'list',
+        name:    'field',
+        message: 'Edit which field?',
+        choices: [
+          { name: 'Rephrased text (shown in CHANGELOG.md)',     value: 'rephrased'      },
+          { name: 'Raw original message',                       value: 'raw'            },
+          ...(entry.includeInPublic
+            ? [{ name: 'Public release notes text',             value: 'publicRephrased' }]
+            : []),
+        ],
+      }]);
+
+      const { edited } = await inquirer.prompt([{
+        type:    'input',
+        name:    'edited',
+        message: 'Edit:',
+        default: entry[field],
+      }]);
+
+      entries = entries.map((e, i) => i === idx ? { ...e, [field]: edited.trim() } : e);
+    }
+  }
+
+  return entries;
+}
+
 // ─── Public Release Notes ─────────────────────────────────────────────────────
 
 /**
- * Displays an LLM public-inclusion suggestion and prompts the user to confirm.
+ * Asks the user about public Release Notes inclusion for a single entry.
  *
- * @param {object} suggestion - { recommendation, reason, publicRephrased }
- * @returns {Promise<'include-suggested'|'include-rephrase'|'exclude'>}
+ * When suggestion is non-null, the LLM result is displayed for review.
+ * When suggestion is null, the user is asked whether to call the LLM,
+ * write the text manually, or exclude.
+ *
+ * Returns one of:
+ *   { action: 'call-llm' }              — caller should call LLM then invoke again with suggestion
+ *   { action: 'include', text: string } — include with this text
+ *   { action: 'manual' }                — user wants to write text manually
+ *   { action: 'exclude' }               — do not include in release notes
+ *
+ * @param {object|null} suggestion  - Pre-computed LLM suggestion, or null.
+ * @returns {Promise<{ action: string, text?: string }>}
  */
 export async function askPublicInclusion(suggestion) {
-  const isInclude = suggestion.recommendation === 'include';
-
   console.log('');
   console.log(chalk.bold('  Release Notes (public):'));
-  console.log(`  LLM suggests: ${isInclude ? chalk.green('include') : chalk.yellow('exclude')}  ${chalk.gray('— ' + suggestion.reason)}`);
-  if (suggestion.publicRephrased) {
-    console.log(`  Public text:  ${chalk.white(suggestion.publicRephrased)}`);
-  }
-  console.log('');
 
+  // ── Path A: LLM suggestion already available ──────────────────────────────
+  if (suggestion) {
+    const isInclude = suggestion.recommendation === 'include';
+    console.log(`  LLM suggests: ${isInclude ? chalk.green('include') : chalk.yellow('exclude')}  ${chalk.gray('— ' + suggestion.reason)}`);
+    if (suggestion.publicRephrased) {
+      console.log(`  Public text:  ${chalk.white(suggestion.publicRephrased)}`);
+    }
+    console.log('');
+
+    const { choice } = await inquirer.prompt([{
+      type:    'list',
+      name:    'choice',
+      message: 'Include in public Release Notes?',
+      default: isInclude ? 'use-suggestion' : 'exclude',
+      choices: [
+        { name: '✅  Yes, use suggested text',   value: 'use-suggestion' },
+        { name: '✏️   Yes, but I will rephrase',  value: 'manual'         },
+        { name: '🚫  No, dev changelog only',     value: 'exclude'        },
+      ],
+    }]);
+
+    if (choice === 'use-suggestion') return { action: 'include', text: suggestion.publicRephrased };
+    if (choice === 'manual')         return { action: 'manual' };
+    return { action: 'exclude' };
+  }
+
+  // ── Path B: no suggestion yet, ask what to do ─────────────────────────────
+  console.log('');
   const { choice } = await inquirer.prompt([{
     type:    'list',
     name:    'choice',
     message: 'Include in public Release Notes?',
-    default: isInclude ? 'include-suggested' : 'exclude',
+    default: 'exclude',
     choices: [
-      { name: '✅  Yes, use suggested public text',  value: 'include-suggested' },
-      { name: '✏️   Yes, but let me rephrase it',     value: 'include-rephrase'  },
-      { name: '🚫  No, dev changelog only',           value: 'exclude'           },
+      { name: '✨  Ask the LLM for a suggestion',  value: 'call-llm' },
+      { name: '✏️   Write the text myself',         value: 'manual'   },
+      { name: '🚫  No — dev changelog only',        value: 'exclude'  },
     ],
   }]);
-  return choice;
+
+  return { action: choice };
 }
 
 // ─── Version Bump ─────────────────────────────────────────────────────────────

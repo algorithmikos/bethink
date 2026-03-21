@@ -12,7 +12,6 @@
 import * as git        from '../core/git-engine.js';
 import * as manifest   from '../adapters/manifest-adapter.js';
 import * as changelog  from '../core/changelog-writer.js';
-import * as vEngine    from '../core/version-engine.js';
 import * as store      from '../core/state-store.js';
 import * as llm        from '../llm/llm-client.js';
 import * as ui         from '../ui/ui-renderer.js';
@@ -20,19 +19,26 @@ import * as ui         from '../ui/ui-renderer.js';
 // ─── Bump ─────────────────────────────────────────────────────────────────────
 
 /**
- * Increments the version in the detected manifest file, writes CHANGELOG.md
- * and RELEASE-NOTES.md, then persists the bumped version to the state store.
+ * Writes the confirmed version to the detected manifest file and persists
+ * the bumped version to the state store.
+ *
+ * Changelog and release-notes files are NOT written here — they are written
+ * by executeTag at the moment the release is actually cut, ensuring the
+ * documents are final and include any post-bump gap commits.
+ *
+ * The version to write is passed in as opts.nextVersion — it was already
+ * calculated and confirmed by the user in S.VERSION. No recalculation is
+ * performed here; this function is a pure write executor.
  *
  * @param {object}   opts
  * @param {string}   opts.projectDir
  * @param {string}   opts.projectRoot
  * @param {string}   opts.branch
+ * @param {string}   opts.nextVersion  - The confirmed version string to write.
  * @param {object[]} opts.entries
- * @param {string|null} opts.preReleaseId
- * @param {string|null} opts.overrideBump
  * @returns {Promise<{ newVersion: string, strategyName: string }>}
  */
-export async function executeBump({ projectDir, projectRoot, branch, entries, preReleaseId, overrideBump }) {
+export async function executeBump({ projectDir, projectRoot, branch, nextVersion, entries }) {
   const latestTag = git.getLatestTag();
   const detected  = await manifest.readManifestVersion(projectDir, latestTag);
 
@@ -40,20 +46,24 @@ export async function executeBump({ projectDir, projectRoot, branch, entries, pr
     throw new Error('No supported manifest file found in project directory.');
   }
 
-  const { version: currentVersion, strategy } = detected;
-  const { nextVersion } = vEngine.calculateNextVersion(currentVersion, entries, preReleaseId, overrideBump);
+  const { strategy } = detected;
+
+  // When bethink.version.json is being written for the first time, tell the
+  // user what it is so the new file is not surprising.
+  const isNewBethinkFile = strategy.name === manifest.BETHINK_VERSION_FILE
+    && !(await manifest.fileExistsAt(projectDir, manifest.BETHINK_VERSION_FILE));
 
   const s1 = ui.startSpinner(`Writing ${nextVersion} to ${strategy.name}…`);
   await manifest.writeManifestVersion(projectDir, nextVersion);
   s1.stop();
 
-  const s2 = ui.startSpinner('Writing CHANGELOG.md…');
-  await changelog.writeChangelog(nextVersion, entries, projectDir);
-  s2.stop();
-
-  const s3 = ui.startSpinner('Writing RELEASE-NOTES.md…');
-  await changelog.writeReleaseNotes(nextVersion, entries, projectDir);
-  s3.stop();
+  if (isNewBethinkFile) {
+    ui.printInfo(
+      `bethink.version.json was created — this is a lightweight version file ` +
+      `used by bethink when no package manager manifest is detected. ` +
+      `Commit it alongside your code.`,
+    );
+  }
 
   // The bumped version is persisted so the Tag action can reference it
   // even if the user closes and reopens the tool before tagging.
@@ -118,12 +128,32 @@ export async function executeCommit({ entries, provider, providers, projectRoot,
     break;
   }
 
+  // Stage all changes. git.stageAll() is used here because the user has
+  // already reviewed the entries and confirmed. If a pre-commit hook rejects
+  // the commit, the staged changes remain intact and the error is surfaced
+  // with a recovery suggestion rather than leaving state inconsistent.
   const s2 = ui.startSpinner('Staging all changes…');
   git.stageAll();
   s2.stop();
 
   const s3 = ui.startSpinner('Creating commit…');
-  git.commit(commitMessage);
+  try {
+    git.commit(commitMessage);
+  } catch (err) {
+    s3.stop(false);
+    // A pre-commit hook or other git error rejected the commit.
+    // The manifest version has already been written (if Bump ran before Commit).
+    // Persist current state so the user can fix the hook issue and resume.
+    await store.saveState(projectRoot, branch, {
+      status: 'pending',
+    });
+    throw new Error(
+      `Commit failed: ${err.message}\n` +
+      `  Staged changes have been preserved. Fix the issue above, then run:\n` +
+      `  git commit -m "${commitMessage.split('\n')[0]}"\n` +
+      `  Or run bethink again to resume from the saved session.`,
+    );
+  }
   s3.stop();
 
   const commitHash = git.getHeadHash();
@@ -141,7 +171,8 @@ export async function executeCommit({ entries, provider, providers, projectRoot,
 // ─── Tag ──────────────────────────────────────────────────────────────────────
 
 /**
- * Creates an annotated Git tag at the current HEAD.
+ * Creates an annotated Git tag at the current HEAD, and writes CHANGELOG.md
+ * and (when publicNotes is enabled) RELEASE-NOTES.md at the moment of tagging.
  * The annotation is LLM-generated from all accumulated entries.
  * State is cleared on success — the tag becomes the canonical version reference.
  *
@@ -151,10 +182,12 @@ export async function executeCommit({ entries, provider, providers, projectRoot,
  * @param {object}   opts.provider
  * @param {object[]} opts.providers
  * @param {string}   opts.projectRoot
+ * @param {string}   opts.projectDir
  * @param {string}   opts.branch
+ * @param {boolean}  opts.publicNotes  - When false, RELEASE-NOTES.md is not written.
  * @returns {Promise<void>}
  */
-export async function executeTag({ version, entries, provider, providers, projectRoot, branch }) {
+export async function executeTag({ version, entries, provider, providers, projectRoot, projectDir, branch, publicNotes }) {
   const spinner = ui.startSpinner('Generating tag annotation…');
   const result  = await llm.generateCommitAndTag(entries, provider, true);
   spinner.stop(result.fromLLM);
@@ -183,9 +216,26 @@ export async function executeTag({ version, entries, provider, providers, projec
     break;
   }
 
+  // ── Create the tag first ──────────────────────────────────────────────────
+  // The tag is created before changelog files are written so that a tag
+  // creation failure (duplicate tag, permission error) leaves no partial
+  // file state on disk. If the file writes fail after a successful tag,
+  // the tag still exists as the canonical version reference and the
+  // changelogs can be written manually or by re-running the tool.
   const s2 = ui.startSpinner(`Creating tag v${version}…`);
   git.createTag(version, tagMessage);
   s2.stop();
+
+  // ── Write changelog files after the tag is confirmed ─────────────────────
+  const sc = ui.startSpinner('Writing CHANGELOG.md…');
+  await changelog.writeChangelog(version, entries, projectDir);
+  sc.stop();
+
+  if (publicNotes) {
+    const sp = ui.startSpinner('Writing RELEASE-NOTES.md…');
+    await changelog.writeReleaseNotes(version, entries, projectDir);
+    sp.stop();
+  }
 
   // The tag is now the canonical version reference — state is no longer needed.
   await store.clearState(projectRoot, branch);

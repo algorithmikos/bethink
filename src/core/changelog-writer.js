@@ -71,18 +71,24 @@ async function writeVersionBlock({ filePath, fileHeader, sectionLabels, version,
     // File is absent; a new one is created below.
   }
 
-  const date  = new Date().toISOString().split('T')[0];
-  let   block = `## [${version}] - ${date}\n`;
+  const date     = new Date().toISOString().split('T')[0];
+  let   block    = `## [${version}] - ${date}\n`;
+  let   hasLines = false;
 
   for (const type of SECTION_ORDER) {
     const group = entries.filter((e) => e.type === type);
     if (group.length === 0) continue;
-    const texts = group.map(getEntryText).filter(Boolean);
+    const texts = group.map(getEntryText).filter((t) => typeof t === 'string' && t.trim().length > 0);
     if (texts.length === 0) continue;
-    block += `\n### ${sectionLabels[type]}\n`;
-    texts.forEach((t) => (block += `- ${t}\n`));
+    block    += `\n### ${sectionLabels[type]}\n`;
+    texts.forEach((t) => (block += `- ${t.trim()}\n`));
+    hasLines  = true;
   }
   block += '\n';
+
+  // A version block with no content lines is not written — it would corrupt
+  // the changelog with a dangling heading and no entries beneath it.
+  if (!hasLines) return;
 
   let content;
   if (!existing) {
@@ -114,7 +120,8 @@ export async function writeChangelog(version, entries, projectDir) {
     sectionLabels: DEV_SECTION_LABELS,
     version,
     entries,
-    getEntryText:  (e) => e.rephrased,
+    // Fall back to the raw message when rephrased is absent (e.g. clipboard-restored entries).
+    getEntryText:  (e) => e.rephrased?.trim() || e.raw?.trim(),
   });
 }
 
@@ -137,6 +144,8 @@ export async function writeReleaseNotes(version, entries, projectDir) {
     sectionLabels: PUBLIC_SECTION_LABELS,
     version,
     entries:       publicEntries,
-    getEntryText:  (e) => e.publicRephrased,
+    // Fall back to the rephrased dev text, then to the raw message,
+    // so public entries with an empty publicRephrased still produce output.
+    getEntryText:  (e) => e.publicRephrased?.trim() || e.rephrased?.trim() || e.raw?.trim(),
   });
 }

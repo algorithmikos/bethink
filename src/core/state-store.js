@@ -88,15 +88,23 @@ export async function saveState(projectRoot, branch, opts) {
   const key  = buildKey(projectRoot, branch);
   const prev = all[key] ?? {};
 
-  const prevEntries  = prev.pendingEntries ?? [];
-  const newEntries   = opts.pendingEntries ?? [];
-  const seenKeys     = new Set(prevEntries.map((e) => `${e.type}::${e.raw}`));
-  const freshEntries = newEntries.filter((e) => !seenKeys.has(`${e.type}::${e.raw}`));
+  // When pendingEntries is explicitly supplied it is the authoritative full list —
+  // used as a replacement, not merged. This is correct for saves after reviewEntries
+  // edits, where the caller holds the complete corrected array.
+  // When pendingEntries is absent (status/hash-only updates) the previous list
+  // is preserved unchanged.
+  const resolvedEntries = opts.pendingEntries !== undefined
+    ? opts.pendingEntries
+    : (prev.pendingEntries ?? []);
 
+  // All fields not explicitly supplied in opts are carried forward from the
+  // previous saved state so that partial updates (e.g. a status-only write
+  // after a failed commit) never silently drop commitHash or bumpedVersion.
   all[key] = {
     status:         opts.status        ?? prev.status        ?? 'pending',
-    pendingEntries: [...prevEntries, ...freshEntries],
+    pendingEntries: resolvedEntries,
     bumpedVersion:  opts.bumpedVersion ?? prev.bumpedVersion ?? null,
+    commitHash:     opts.commitHash    ?? prev.commitHash    ?? null,
     savedAt:        new Date().toISOString(),
   };
 

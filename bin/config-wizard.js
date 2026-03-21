@@ -148,6 +148,10 @@ export async function runConfigWizard() {
       choices.push({ name: '⬆️   Set default (move to top)',   value: 'reorder' });
     }
 
+    choices.push({ name: '⚙️   Toggle auto-suggest public notes',  value: 'autosuggest'   });
+    choices.push({ name: '⏱   Set LLM request timeout',            value: 'timeout'       });
+    choices.push({ name: '📝  Set commit message convention',       value: 'convention'    });
+    choices.push({ name: '🎯  Set default actions',                 value: 'defaultactions'});
     choices.push({ name: '✔  Done', value: 'done' });
 
     const { action } = await inquirer.prompt([{
@@ -160,6 +164,83 @@ export async function runConfigWizard() {
     if (action === 'done') {
       managing = false;
       break;
+    }
+
+    if (action === 'autosuggest') {
+      const current = config.autoSuggestPublicNotes ?? false;
+      const { value } = await inquirer.prompt([{
+        type:    'list',
+        name:    'value',
+        message: 'Public notes LLM suggestion behaviour:',
+        default: current,
+        choices: [
+          { name: '⚡  Auto — call LLM automatically for every entry',  value: true  },
+          { name: '🙋  Ask  — prompt before calling LLM (default)',      value: false },
+        ],
+      }]);
+      config.autoSuggestPublicNotes = value;
+      printSuccess(`autoSuggestPublicNotes set to ${value}.`);
+      console.log('');
+    }
+
+    if (action === 'timeout') {
+      const current = config.llmTimeoutMs ?? 30000;
+      const { ms } = await inquirer.prompt([{
+        type:     'input',
+        name:     'ms',
+        message:  `LLM request timeout in milliseconds (current: ${current}):`,
+        default:  String(current),
+        validate: (v) => (!isNaN(parseInt(v, 10)) && parseInt(v, 10) > 0) || 'Enter a positive number.',
+      }]);
+      config.llmTimeoutMs = parseInt(ms, 10);
+      printSuccess(`LLM timeout set to ${config.llmTimeoutMs}ms.`);
+      console.log('');
+    }
+
+    if (action === 'convention') {
+      const current = config.commitConvention ?? 'conventional';
+      const { value } = await inquirer.prompt([{
+        type:    'list',
+        name:    'value',
+        message: 'Commit message convention:',
+        default: current,
+        choices: [
+          { name: 'conventional  (feat/fix/chore/refactor…)',   value: 'conventional' },
+          { name: 'angular       (same as conventional)',        value: 'angular'      },
+          { name: 'emoji         (🎉 feat, 🐛 fix…)',            value: 'emoji'        },
+          { name: 'custom…',                                     value: '__custom__'   },
+        ],
+      }]);
+      if (value === '__custom__') {
+        const { custom } = await inquirer.prompt([{
+          type:     'input',
+          name:     'custom',
+          message:  'Describe your convention (this hint is sent to the LLM):',
+          validate: (v) => v.trim().length > 0 || 'Cannot be empty.',
+        }]);
+        config.commitConvention = custom.trim();
+      } else {
+        config.commitConvention = value;
+      }
+      printSuccess(`Commit convention set to "${config.commitConvention}".`);
+      console.log('');
+    }
+
+    if (action === 'defaultactions') {
+      const current = config.defaultActions ?? ['bump', 'commit', 'tag'];
+      const { selected } = await inquirer.prompt([{
+        type:    'checkbox',
+        name:    'selected',
+        message: 'Which actions should be pre-selected by default?',
+        choices: [
+          { name: '📦  Bump',    value: 'bump',   checked: current.includes('bump')   },
+          { name: '💬  Commit',  value: 'commit', checked: current.includes('commit') },
+          { name: '🏷   Tag',    value: 'tag',    checked: current.includes('tag')    },
+        ],
+      }]);
+      config.defaultActions = selected;
+      printSuccess(`Default actions set to: ${selected.join(', ') || '(none)'}.`);
+      console.log('');
     }
 
     if (action === 'add') {
@@ -178,6 +259,11 @@ export async function runConfigWizard() {
       }]);
       const removed = config.providers.splice(idx, 1)[0];
       printSuccess(`Removed ${providerLabel(removed)}.`);
+      if (config.providers.length > 0) {
+        printInfo(`Default provider is now: ${providerLabel(config.providers[0])}`);
+      } else {
+        printWarning('No providers configured. Add one before running bethink.');
+      }
       console.log('');
     }
 

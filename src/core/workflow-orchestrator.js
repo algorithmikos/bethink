@@ -16,6 +16,7 @@ import * as store  from '../core/state-store.js';
 import * as llm    from '../llm/llm-client.js';
 import * as ui     from '../ui/ui-renderer.js';
 import clipboardy  from 'clipboardy';
+import chalk       from 'chalk';
 
 // ─── Commit Filtering ─────────────────────────────────────────────────────────
 
@@ -51,19 +52,33 @@ function detectPostBumpGap(sinceRef) {
 // ─── Single Entry Enrichment ──────────────────────────────────────────────────
 
 /**
- * Runs LLM rephrasing and public-inclusion decisions for a single entry.
- * Falls back to the raw message when the LLM is unavailable.
+ * Runs LLM rephrasing and (when enabled) public-inclusion decisions for a
+ * single entry. Falls back to the raw message when the LLM is unavailable.
  *
- * @param {object}   entry            - Raw entry { type, raw }.
- * @param {object}   provider         - The active LLM provider.
- * @param {object[]} providers        - All configured providers (for retry/switch UI).
- * @returns {Promise<object>}         - Enriched entry with rephrased and public fields.
+ * @param {object}   entry                          - Raw entry { type, raw }.
+ * @param {object}   provider                       - The active LLM provider.
+ * @param {object[]} providers                      - All configured providers.
+ * @param {object}   projectConfig                  - Per-repo config { publicNotes }.
+ * @param {boolean}  autoSuggestPublicNotes         - Global flag from ~/.bethink.json.
+ * @returns {Promise<object>}                       - Enriched entry.
  */
-async function enrichEntry(entry, provider, providers) {
+async function enrichEntry(entry, provider, providers, projectConfig, autoSuggestPublicNotes) {
   let rephrased      = entry.raw;
   let activeProvider = provider;
 
   // ── Rephrase decision ──────────────────────────────────────────────────────
+  // Build entries describe CI/CD or infrastructure changes. LLM rephrasing
+  // adds no value here — the type itself is self-explanatory. Skip straight
+  // through; the raw message is used as-is.
+  if (entry.type === 'build') {
+    return {
+      ...entry,
+      rephrased:       entry.raw,
+      includeInPublic: false,
+      publicRephrased: '',
+    };
+  }
+
   const rephraseChoice = await ui.askRephraseChoice();
 
   if (rephraseChoice === 'rephrase') {
@@ -112,21 +127,44 @@ async function enrichEntry(entry, provider, providers) {
   }
 
   // ── Public inclusion decision ──────────────────────────────────────────────
-  let includeInPublic  = false;
-  let publicRephrased  = '';
+  // Skipped entirely when the project is not configured for public release notes.
+  let includeInPublic = false;
+  let publicRephrased = '';
 
-  const pubSpinner  = ui.startSpinner('Evaluating public relevance…');
-  const suggestion  = await llm.suggestPublicEntry(entry.raw, rephrased, entry.type, activeProvider);
-  pubSpinner.stop(suggestion.fromLLM);
+  if (projectConfig.publicNotes) {
+    let suggestion = null;
 
-  const publicChoice = await ui.askPublicInclusion(suggestion);
+    if (autoSuggestPublicNotes) {
+      // Global flag: call LLM first, then present the result for review.
+      const pubSpinner = ui.startSpinner('Evaluating public relevance…');
+      suggestion       = await llm.suggestPublicEntry(entry.raw, rephrased, entry.type, activeProvider);
+      pubSpinner.stop(suggestion.fromLLM);
+    }
 
-  if (publicChoice === 'include-suggested') {
-    includeInPublic = true;
-    publicRephrased = suggestion.publicRephrased;
-  } else if (publicChoice === 'include-rephrase') {
-    publicRephrased = await ui.askEditMessage(suggestion.publicRephrased);
-    includeInPublic = true;
+    // Single prompt covers: use suggestion / manual / exclude / call-llm.
+    const result = await ui.askPublicInclusion(suggestion);
+
+    if (result.action === 'call-llm') {
+      // User explicitly requested the LLM — call it now and ask again with the result.
+      const pubSpinner2 = ui.startSpinner('Evaluating public relevance…');
+      suggestion        = await llm.suggestPublicEntry(entry.raw, rephrased, entry.type, activeProvider);
+      pubSpinner2.stop(suggestion.fromLLM);
+      const result2 = await ui.askPublicInclusion(suggestion);
+      if (result2.action === 'include') {
+        includeInPublic = true;
+        publicRephrased = result2.text || rephrased;
+      } else if (result2.action === 'manual') {
+        publicRephrased = await ui.askEditMessage(rephrased);
+        includeInPublic = true;
+      }
+    } else if (result.action === 'include') {
+      includeInPublic = true;
+      publicRephrased = result.text || rephrased;
+    } else if (result.action === 'manual') {
+      publicRephrased = await ui.askEditMessage(rephrased);
+      includeInPublic = true;
+    }
+    // result.action === 'exclude' — nothing to do
   }
 
   return { ...entry, rephrased, includeInPublic, publicRephrased };
@@ -144,18 +182,35 @@ async function enrichEntry(entry, provider, providers) {
 export async function runSmartCopyFallback(context) {
   const clipboardText = await llm.buildClipboardContext(context);
 
+  // Attempt clipboard write. On headless servers, SSH sessions, or environments
+  // without a display, clipboardy will throw. In that case the context is printed
+  // to stdout so the user can copy it manually.
+  let clipboardWritten = false;
   try {
     await clipboardy.write(clipboardText);
+    clipboardWritten = true;
     ui.printSuccess('Full context copied to clipboard.');
+  } catch {
+    ui.printWarning('Clipboard unavailable (headless / SSH environment).');
+    ui.printInfo('Copy the context below manually, process it with a web LLM, then paste the result.');
     console.log('');
-    ui.printInfo('Paste the context into a web LLM, then paste the JSON result back here.');
-    console.log('');
+    console.log(chalk.gray('─'.repeat(60)));
+    console.log(clipboardText);
+    console.log(chalk.gray('─'.repeat(60)));
+  }
 
+  console.log('');
+  if (clipboardWritten) {
+    ui.printInfo('Paste the context into a web LLM, then paste the JSON result back here.');
+  }
+  console.log('');
+
+  try {
     const raw   = await ui.askPasteResult();
     const match = raw.match(/\{[\s\S]*\}/);
     return JSON.parse(match ? match[0] : raw);
   } catch {
-    ui.printError('Smart Copy failed — clipboard inaccessible or result unparseable.');
+    ui.printError('Could not parse the pasted result.');
     return null;
   }
 }
@@ -180,7 +235,7 @@ export async function runSmartCopyFallback(context) {
  * @param {object|null} opts.savedState
  * @returns {Promise<{ entries: object[], postBumpGapCommits: object[] }>}
  */
-export async function collectAndEnrichEntries({ projectRoot, branch, currentVersion, provider, providers, savedState }) {
+export async function collectAndEnrichEntries({ projectRoot, branch, currentVersion, provider, providers, savedState, projectConfig, autoSuggestPublicNotes }) {
   const latestTag       = git.getLatestTag();
   const commitsSinceTag = filterBuildCommits(git.getCommitsSinceRef(latestTag));
 
@@ -195,12 +250,6 @@ export async function collectAndEnrichEntries({ projectRoot, branch, currentVers
     ? detectPostBumpGap(savedState.commitHash)
     : [];
 
-  if (postBumpGapCommits.length > 0) {
-    ui.printWarning(`${postBumpGapCommits.length} commit(s) detected after the last bump. These will be appended to release artifacts.`);
-    postBumpGapCommits.forEach((c) => console.log(`    ${c.hash}  ${c.subject}`));
-    console.log('');
-  }
-
   // ── Restore pending entries from saved state ───────────────────────────────
   let entries = savedState?.pendingEntries ?? [];
 
@@ -208,12 +257,39 @@ export async function collectAndEnrichEntries({ projectRoot, branch, currentVers
     ui.printInfo(`${entries.length} pending entr${entries.length === 1 ? 'y' : 'ies'} restored from previous session.`);
   }
 
+  // ── Surface post-bump gap commits ─────────────────────────────────────────
+  // Commits added after the bump but before the tag are listed once, clearly.
+  // They are not auto-added as entries — the user decides what to log for them.
+  if (postBumpGapCommits.length > 0) {
+    console.log('');
+    ui.printWarning(`${postBumpGapCommits.length} commit(s) were made after the last bump with no changelog entry:`);
+    postBumpGapCommits.forEach((c) => console.log(`    ${chalk.gray(c.hash)}  ${c.subject}`));
+    ui.printInfo('Add entries below to document these changes before proceeding.');
+    console.log('');
+  }
+
   // ── Entry collection loop ──────────────────────────────────────────────────
+  // Provider health is checked at most once per collection session.
+  let sessionProviderHealthy = null;
   let collecting = true;
   while (collecting) {
     const action = await ui.askEntryAction(entries.length > 0);
 
     if (action === '__back') {
+      // Offer to save before discarding, so the user doesn't lose work.
+      if (entries.length > 0) {
+        const saveChoice = await ui.askSaveBeforeBack();
+        if (saveChoice === 'save') {
+          await store.saveState(projectRoot, branch, {
+            pendingEntries: entries,
+            bumpedVersion:  savedState?.bumpedVersion ?? null,
+            status:         'pending',
+          });
+          ui.printSuccess('Session saved. Run bethink again to resume.');
+          process.exit(0);
+        }
+        // saveChoice === 'discard' — fall through and exit the loop
+      }
       collecting = false;
       break;
     }
@@ -221,6 +297,18 @@ export async function collectAndEnrichEntries({ projectRoot, branch, currentVers
     if (action === 'proceed') {
       collecting = false;
       break;
+    }
+
+    if (action === 'review') {
+      entries = await ui.reviewEntries(entries);
+      // Persist the corrected entries immediately so an interruption after
+      // editing does not restore the pre-edit versions from state.
+      await store.saveState(projectRoot, branch, {
+        pendingEntries: entries,
+        bumpedVersion:  savedState?.bumpedVersion ?? null,
+        status:         'pending',
+      });
+      continue;
     }
 
     if (action === 'save') {
@@ -238,7 +326,16 @@ export async function collectAndEnrichEntries({ projectRoot, branch, currentVers
     const rawEntry = { type: action, raw };
 
     // ── LLM health gate ────────────────────────────────────────────────────
-    const healthy = await llm.checkProviderHealth(provider);
+    // The health result is cached for the lifetime of the collection loop.
+    // A live HTTP check is made only on the first entry; subsequent entries
+    // reuse the cached result. If the provider goes down mid-session, the
+    // next entry will still use the cached 'healthy' value — but the LLM
+    // call itself will fail and fall back gracefully through the existing
+    // error handling in rephraseEntry / suggestPublicEntry.
+    if (sessionProviderHealthy === null) {
+      sessionProviderHealthy = await llm.checkProviderHealth(provider);
+    }
+    const healthy = sessionProviderHealthy;
     if (!healthy) {
       const fallbackChoice = await ui.askLLMFallback();
 
@@ -277,7 +374,7 @@ export async function collectAndEnrichEntries({ projectRoot, branch, currentVers
     }
 
     // ── Normal LLM enrichment ─────────────────────────────────────────────
-    const enriched = await enrichEntry(rawEntry, provider, providers);
+    const enriched = await enrichEntry(rawEntry, provider, providers, projectConfig, autoSuggestPublicNotes);
     entries.push(enriched);
   }
 

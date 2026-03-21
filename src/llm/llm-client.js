@@ -19,10 +19,28 @@ import { fileURLToPath } from 'url';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const OLLAMA_BASE_URL  = 'http://localhost:11434';
-const GEMINI_BASE_URL  = 'https://generativelanguage.googleapis.com/v1beta/models';
-const PROMPT_DIR       = join(dirname(fileURLToPath(import.meta.url)), '../../config/prompts');
-const REQUEST_TIMEOUT  = 30_000; // ms
+const OLLAMA_BASE_URL = 'http://localhost:11434';
+const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
+const PROMPT_DIR      = join(dirname(fileURLToPath(import.meta.url)), '../../config/prompts');
+
+// Request timeout — overridden at startup by configure() from the global config.
+let REQUEST_TIMEOUT = 30_000; // ms
+
+// Commit convention hint — overridden at startup by configure().
+let COMMIT_CONVENTION = 'conventional';
+
+/**
+ * Applies runtime configuration from the loaded global config object.
+ * Called once at startup in cli.js before any LLM calls are made.
+ *
+ * @param {object} config
+ * @param {number}  [config.llmTimeoutMs]
+ * @param {string}  [config.commitConvention]
+ */
+export function configure({ llmTimeoutMs, commitConvention } = {}) {
+  if (typeof llmTimeoutMs === 'number' && llmTimeoutMs > 0) REQUEST_TIMEOUT = llmTimeoutMs;
+  if (typeof commitConvention === 'string' && commitConvention.trim()) COMMIT_CONVENTION = commitConvention.trim();
+}
 
 // ─── Rephrase Guidance ───────────────────────────────────────────────────────
 
@@ -268,9 +286,10 @@ export async function generateCommitAndTag(entries, provider, includeTag = true)
 
   try {
     const prompt = await loadPrompt('commit-and-tag.txt', {
-      ENTRIES_LIST: entriesList,
-      TAG_NOTE:     includeTag
-        ? '2–4 terse technical sentences summarizing all changes for developers reading git log.'
+      ENTRIES_LIST:       entriesList,
+      COMMIT_CONVENTION:  COMMIT_CONVENTION,
+      TAG_NOTE:           includeTag
+        ? '2-4 terse technical sentences summarizing all changes for developers reading git log.'
         : 'Leave tagMessage as an empty string "".',
     });
     const raw    = await complete(prompt, provider, provider.type === 'ollama');
