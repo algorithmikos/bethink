@@ -1,10 +1,11 @@
 {
   "name": "bethink",
-  "version": "4.1.0",
+  "version": "1.5.1",
   "description": "Language-agnostic CLI for versioning, changelog, commit, and tag automation with LLM polish",
   "type": "module",
+  "author": "Umar al-Fayiz",
   "bin": {
-    "bethink": "./bin/cli.js"
+    "bethink": "bin/cli.js"
   },
   "scripts": {
     "start": "node bin/cli.js"
