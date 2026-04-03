@@ -42,7 +42,7 @@ Any combination of these three actions is valid. The tool operates on **one repo
 ## Installation
 
 ```bash
-npm install -g bethink
+npm install -g @algorithmikos/bethink
 ```
 
 Node.js ≥ 18 is required.
